@@ -36,6 +36,8 @@ internal class PocketSettings(context: Context, storeName: String? = "pocket_app
                 ?: defaultReader.fit,
             readAhead = store?.getInt("reader_read_ahead", defaultReader.readAhead)
                 ?.takeIf { it in ReadAheadPages } ?: defaultReader.readAhead,
+            mode = PocketReaderMode.entries.firstOrNull { it.name == store?.getString("reader_mode", null) }
+                ?: defaultReader.mode,
         ),
     )
         private set
@@ -48,7 +50,8 @@ internal class PocketSettings(context: Context, storeName: String? = "pocket_app
     fun updateReader(value: PocketReaderPreferences) {
         reader = value
         store?.edit()?.putBoolean("reader_direction_rtl", value.rightToLeft)
-            ?.putString("reader_fit", value.fit.name)?.putInt("reader_read_ahead", value.readAhead)?.apply()
+            ?.putString("reader_fit", value.fit.name)?.putInt("reader_read_ahead", value.readAhead)
+            ?.putString("reader_mode", value.mode.name)?.apply()
     }
 
     companion object {

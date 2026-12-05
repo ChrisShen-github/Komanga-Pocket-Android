@@ -26,6 +26,8 @@ data class KomgaSeries(
     val bookCount: Int,
     val readCount: Int,
     val inProgressCount: Int,
+    val authors: List<String> = if (author.isBlank()) emptyList() else listOf(author),
+    val tags: List<String> = emptyList(),
 )
 
 data class KomgaBook(

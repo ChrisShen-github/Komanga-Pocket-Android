@@ -14,6 +14,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.waitForUpOrCancellation
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
@@ -21,6 +22,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -30,7 +32,10 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.PagerDefaults
 import androidx.compose.foundation.pager.PagerSnapDistance
@@ -57,11 +62,14 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
@@ -72,6 +80,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.platform.LocalView
@@ -83,6 +92,7 @@ import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowCompat
@@ -126,10 +136,17 @@ internal enum class PocketReaderFit(val label: String) {
     Height("适应高度"),
 }
 
+internal enum class PocketReaderMode(val label: String) {
+    Single("单页"),
+    Spread("双页"),
+    Continuous("连续滚动"),
+}
+
 internal data class PocketReaderPreferences(
     val rightToLeft: Boolean = true,
     val fit: PocketReaderFit = PocketReaderFit.Automatic,
     val readAhead: Int = 2,
+    val mode: PocketReaderMode = PocketReaderMode.Single,
 )
 
 @Composable
@@ -202,7 +219,7 @@ private fun ReaderContent(
     onCompleted: (() -> Unit)? = null,
     beforeRetry: suspend (Int) -> Unit = {},
 ) {
-    var showControls by remember { mutableStateOf(false) }
+    var showControls by rememberSaveable { mutableStateOf(false) }
     ReaderSystemBars(showControls)
 
     if (pageCount <= 0) {
@@ -218,71 +235,69 @@ private fun ReaderContent(
         return
     }
 
-    val pager = rememberPagerState(initialPage = startPage.coerceIn(0 until pageCount)) { pageCount }
-    val coroutineScope = rememberCoroutineScope()
+    var logicalPage by rememberSaveable { mutableIntStateOf(startPage.coerceIn(0 until pageCount)) }
+    var savedSeparation by rememberSaveable { mutableStateOf(IntArray(0)) }
+    val separatedPages = remember(savedSeparation, pageCache.separatedPages) {
+        savedSeparation.toSet() + pageCache.separatedPages
+    }
+    LaunchedEffect(separatedPages) {
+        if (separatedPages.size != savedSeparation.size) savedSeparation = separatedPages.toIntArray()
+    }
+    var observed by remember { mutableStateOf<ReaderPosition?>(null) }
+    var request by remember { mutableStateOf<ReaderJump?>(null) }
     val reportPosition by rememberUpdatedState(onPageChanged)
     val prepareRetry by rememberUpdatedState(beforeRetry)
-    var lastReportedPage by remember { mutableIntStateOf(-1) }
-    var completionRequested by remember { mutableStateOf(false) }
-
-    val current = pager.currentPage
-    val prefetch = remember(pageCache) { ReaderPrefetchWindow(current) }
-    val readAhead = preferences.readAhead.coerceIn(0, 12)
-    LaunchedEffect(pageCache, current, pageCount, readAhead) {
-        val adjacent = prefetch.neighbors(current, pageCount, readAhead)
-        pageCache.cancelExcept(adjacent + current)
-        // Let the current slot submit its visible load before starting speculative work.
-        withFrameNanos { }
-        for (page in adjacent) pageCache.load(page, speculative = true)
+    var lastReportedPage by rememberSaveable { mutableIntStateOf(-1) }
+    var completionRequested by rememberSaveable { mutableStateOf(false) }
+    val position = observed?.takeIf { it.mode == preferences.mode }
+    val displayed = position?.displayedPage
+    LaunchedEffect(displayed) {
+        if (displayed != null && lastReportedPage != displayed) {
+            withFrameNanos { }
+            delay(ReaderStyle.positionSettleMillis)
+            lastReportedPage = displayed
+            pageCache.traceSettled(displayed)
+            reportPosition(displayed)
+        }
     }
-
     val goToPage: (Int) -> Unit = { target ->
-        coroutineScope.launch { pager.animateScrollToPage(target.coerceIn(0 until pageCount)) }
+        val page = target.coerceIn(0 until pageCount)
+        logicalPage = page
+        observed = null
+        request = ReaderJump(page, (request?.sequence ?: 0) + 1)
     }
 
     Box(Modifier.fillMaxSize().background(ReaderStyle.canvas)) {
-        // Manga order is independent of the device's interface language.
-        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
-            HorizontalPager(
-                state = pager,
-                modifier = Modifier.fillMaxSize(),
-                reverseLayout = preferences.rightToLeft,
-                beyondViewportPageCount = if (readAhead > 0) 1 else 0,
-                flingBehavior = PagerDefaults.flingBehavior(
-                    state = pager,
-                    pagerSnapDistance = PagerSnapDistance.atMost(1),
-                    snapPositionalThreshold = ReaderStyle.slowDragThreshold,
-                ),
-            ) { page ->
-                ReaderPage(
-                    page = page,
-                    cache = pageCache,
-                    focused = page == current,
-                    settled = !pager.isScrollInProgress && pager.settledPage == page,
-                    controlsVisible = showControls,
-                    fit = preferences.fit,
-                    beforeRetry = { prepareRetry(page) },
-                    onToggleControls = { showControls = !showControls },
-                    onDisplayed = {
-                        if (lastReportedPage != page) {
-                            lastReportedPage = page
-                            pageCache.traceSettled(page)
-                            reportPosition(page)
-                        }
-                    },
-                )
+        key(preferences.mode) {
+            val start = remember { logicalPage }
+            val onToggleControls = { showControls = !showControls }
+            val onPosition: (ReaderPosition) -> Unit = {
+                if (it.jumpSequence == request?.sequence) {
+                    observed = it
+                    if (it.settled) logicalPage = it.page
+                }
+            }
+            if (preferences.mode == PocketReaderMode.Continuous) {
+                ContinuousReader(pageCount, start, request, pageCache, preferences, showControls, prepareRetry,
+                    onToggleControls, onPosition)
+            } else {
+                HorizontalReader(pageCount, start, request, separatedPages, pageCache, preferences, showControls, prepareRetry,
+                    onToggleControls, onPosition)
             }
         }
 
         if (showControls) {
             ReaderHeader(title, chapter, onBack, onSettings, Modifier.align(Alignment.TopCenter))
             val completeLastPage = onCompleted?.takeIf {
-                current == pageCount - 1 && lastReportedPage == current && !pager.isScrollInProgress && !completionRequested
+                position?.lastPageVisible == true && displayed != null &&
+                    lastReportedPage == displayed && !completionRequested
             }
             ReaderFooter(
-                page = current,
+                page = position?.page ?: logicalPage,
                 pageCount = pageCount,
                 rightToLeft = preferences.rightToLeft,
+                previous = position?.previous,
+                next = position?.next,
                 onPageSelected = goToPage,
                 modifier = Modifier.align(Alignment.BottomCenter),
                 onComplete = completeLastPage?.let { markRead ->
@@ -296,22 +311,225 @@ private fun ReaderContent(
     }
 }
 
+private data class ReaderJump(val page: Int, val sequence: Int)
+
+private data class ReaderPosition(
+    val mode: PocketReaderMode,
+    val page: Int,
+    val settled: Boolean,
+    val displayedPage: Int?,
+    val previous: Int?,
+    val next: Int?,
+    val lastPageVisible: Boolean,
+    val jumpSequence: Int?,
+)
+
 @Composable
-private fun ReaderPage(
-    page: Int,
+private fun HorizontalReader(
+    pageCount: Int,
+    start: Int,
+    jump: ReaderJump?,
+    detectedSeparation: Set<Int>,
     cache: ReaderPageCache,
-    focused: Boolean,
-    settled: Boolean,
-    controlsVisible: Boolean,
-    fit: PocketReaderFit,
-    beforeRetry: suspend () -> Unit,
+    preferences: PocketReaderPreferences,
+    showControls: Boolean,
+    beforeRetry: suspend (Int) -> Unit,
     onToggleControls: () -> Unit,
-    onDisplayed: () -> Unit,
+    onPosition: (ReaderPosition) -> Unit,
 ) {
+    val spread = preferences.mode == PocketReaderMode.Spread
+    val separatedPages = if (spread) detectedSeparation else emptySet()
+    var appliedSeparatedPages by remember { mutableStateOf(separatedPages) }
+    val layout = remember(pageCount, appliedSeparatedPages) { ReaderSpreadLayout(pageCount, appliedSeparatedPages) }
+    val pager = rememberPagerState(initialPage = if (spread) layout.indexOf(start) else start) {
+        if (spread) layout.count else pageCount
+    }
+    var appliedJump by remember { mutableStateOf(jump) }
+    var preferredPage by remember { mutableIntStateOf(start) }
+    var landingPage by remember { mutableStateOf<Int?>(start) }
+    var initialized by remember { mutableStateOf(false) }
+    val slot = pager.currentPage
+    val pages = if (spread) layout.pagesAt(slot) else listOf(slot)
+    val selected = preferredPage.takeIf { it in pages } ?: pages.firstOrNull() ?: start
+    val moving = pager.isScrollInProgress
+    val pendingLayout = separatedPages != appliedSeparatedPages
+    val pendingJump = jump != appliedJump
+
+    LaunchedEffect(initialized, pendingLayout, separatedPages, jump, moving) {
+        if (moving && !pendingJump) return@LaunchedEffect
+        if (initialized && !pendingLayout && !pendingJump) return@LaunchedEffect
+        val target = when {
+            pendingJump -> jump?.page ?: start
+            !initialized -> start
+            else -> selected
+        }
+        val newLayout = if (pendingLayout) ReaderSpreadLayout(pageCount, separatedPages) else layout
+        preferredPage = target
+        landingPage = target
+        appliedJump = jump
+        // Ask the pager to align to the logical page on the same remeasure as the slot change.
+        pager.requestScrollToPage(if (spread) newLayout.indexOf(target) else target)
+        appliedSeparatedPages = separatedPages
+        initialized = true
+    }
+    LaunchedEffect(initialized, slot, appliedSeparatedPages, landingPage, moving) {
+        if (!initialized) return@LaunchedEffect
+        if (!moving && landingPage?.let { it in pages } == true) landingPage = null
+        if (!moving && landingPage == null && !pendingLayout && !pendingJump) preferredPage = selected
+    }
+    val settled = initialized && !moving && !pendingLayout && !pendingJump && landingPage == null
+    val ready = pages.isNotEmpty() && pages.all { cache.cached(it) != null }
+    val lastPageVisible = pages.lastOrNull() == pageCount - 1 && ready
+    val next = if (spread) layout.pagesAt(slot + 1).firstOrNull() else (slot + 1).takeIf { it < pageCount }
+    val previous = if (spread) layout.pagesAt(slot - 1).firstOrNull() else (slot - 1).takeIf { it >= 0 }
+    val position = ReaderPosition(preferences.mode, selected, settled, selected.takeIf { settled && ready },
+        previous, next, settled && ready && lastPageVisible, appliedJump?.sequence)
+    val publish by rememberUpdatedState(onPosition)
+    LaunchedEffect(position) { publish(position) }
+
+    ReaderPrefetch(cache, selected, pages, pageCount, preferences.readAhead)
+    // Keep manga order consistent when Android itself uses a right-to-left language.
+    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+        HorizontalPager(
+            state = pager,
+            modifier = Modifier.fillMaxSize(),
+            reverseLayout = preferences.rightToLeft,
+            beyondViewportPageCount = if (preferences.readAhead > 0) 1 else 0,
+            flingBehavior = PagerDefaults.flingBehavior(
+                state = pager,
+                pagerSnapDistance = PagerSnapDistance.atMost(1),
+                snapPositionalThreshold = ReaderStyle.slowDragThreshold,
+            ),
+            key = { index -> if (spread) layout.pagesAt(index).firstOrNull() ?: index else index },
+        ) { index ->
+            val unit = if (spread) layout.pagesAt(index) else listOf(index)
+            val focused = index == slot
+            if (unit.size == 1) {
+                val page = unit.single()
+                val loaded = readerPage(cache, page, focused) { beforeRetry(page) }
+                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    ReaderToolbarTouchTarget(showControls, onToggleControls)
+                    if (loaded.image == null) {
+                        ReaderPageStatus(loaded)
+                    } else {
+                        val image = remember(loaded.image) { loaded.image.asImageBitmap() }
+                        ReaderArtwork(image, page, preferences.fit, readerControlsLabel(showControls), onToggleControls)
+                    }
+                }
+            } else if (unit.size == 2) {
+                SpreadReaderPage(unit, focused, cache, preferences, showControls, beforeRetry, onToggleControls)
+            }
+        }
+    }
+}
+
+@Composable
+private fun ContinuousReader(
+    pageCount: Int,
+    start: Int,
+    jump: ReaderJump?,
+    cache: ReaderPageCache,
+    preferences: PocketReaderPreferences,
+    showControls: Boolean,
+    beforeRetry: suspend (Int) -> Unit,
+    onToggleControls: () -> Unit,
+    onPosition: (ReaderPosition) -> Unit,
+) {
+    val list = rememberLazyListState(initialFirstVisibleItemIndex = start)
+    var pinnedPage by remember { mutableStateOf<Int?>(start) }
+    var appliedJump by remember { mutableStateOf(jump) }
+    var initialized by remember { mutableStateOf(false) }
+    val moving = list.isScrollInProgress
+    val pendingJump = jump != appliedJump
+    LaunchedEffect(initialized, jump, moving) {
+        if (!initialized || pendingJump) {
+            val target = if (pendingJump) jump?.page ?: start else start
+            pinnedPage = target
+            list.requestScrollToItem(target)
+            appliedJump = jump
+            initialized = true
+        } else if (moving) {
+            pinnedPage = null
+        }
+    }
+    val viewport = list.layoutInfo
+    val visible = viewport.visibleItemsInfo
+    val visiblePages = visible.map { it.index }
+    val anchor = pinnedPage ?: when {
+        !list.canScrollForward && pageCount - 1 in visiblePages -> pageCount - 1
+        else -> visible.maxByOrNull { item ->
+            minOf(item.offset + item.size, viewport.viewportEndOffset) - maxOf(item.offset, viewport.viewportStartOffset)
+        }?.index ?: list.firstVisibleItemIndex
+    }
+    val ready = anchor in visiblePages && cache.cached(anchor) != null
+    val settled = initialized && !moving && !pendingJump
+    val lastPageVisible = pageCount - 1 in visiblePages && cache.cached(pageCount - 1) != null
+    val position = ReaderPosition(PocketReaderMode.Continuous, anchor, settled, anchor.takeIf { settled && ready },
+        (anchor - 1).takeIf { it >= 0 }, (anchor + 1).takeIf { it < pageCount },
+        settled && anchor == pageCount - 1 && lastPageVisible, appliedJump?.sequence)
+    val publish by rememberUpdatedState(onPosition)
+    LaunchedEffect(position) { publish(position) }
+    ReaderPrefetch(cache, anchor, visiblePages + anchor, pageCount, preferences.readAhead)
+
+    BoxWithConstraints(Modifier.fillMaxSize()) {
+        val viewportWidth = maxWidth
+        val viewportHeight = maxHeight
+        val density = LocalDensity.current
+        LazyColumn(
+            state = list,
+            modifier = Modifier.fillMaxSize(),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            items(pageCount, key = { it }) { page ->
+                val loaded = readerPage(cache, page, page in visiblePages || page == anchor) { beforeRetry(page) }
+                val size = cache.pageDimensions(page)
+                val aspect = size?.let { it.width.toFloat() / it.height } ?: 0.69f
+                val width = when (preferences.fit) {
+                    PocketReaderFit.Height -> minOf(viewportWidth, viewportHeight * aspect)
+                    PocketReaderFit.Original -> minOf(viewportWidth,
+                        size?.let { with(density) { it.width.toDp() } } ?: viewportWidth)
+                    else -> viewportWidth
+                }
+                Box(Modifier.fillMaxWidth().height(maxOf(120.dp, width / aspect)),
+                    contentAlignment = Alignment.Center) {
+                    ReaderToolbarTouchTarget(showControls, onToggleControls, wholeHeight = true)
+                    val bitmap = loaded.image
+                    if (bitmap != null) {
+                        Image(remember(bitmap) { bitmap.asImageBitmap() }, "第 ${page + 1} 页",
+                            Modifier.width(width).height(width / aspect), contentScale = ContentScale.Fit)
+                    } else if (page in visiblePages || page == anchor) ReaderPageStatus(loaded)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ReaderPrefetch(cache: ReaderPageCache, anchor: Int, active: List<Int>, pageCount: Int, readAhead: Int) {
+    val prefetch = remember(cache) { ReaderPrefetchWindow(anchor) }
+    LaunchedEffect(cache, anchor, active, pageCount, readAhead) {
+        val adjacent = prefetch.neighbors(anchor, pageCount, readAhead.coerceIn(0, 12))
+        cache.cancelExcept(adjacent + active)
+        // Leave the current slot priority for visible requests before speculative loading.
+        withFrameNanos { }
+        for (page in adjacent) if (page !in active) cache.load(page, speculative = true)
+    }
+}
+
+private data class ReaderPageLoad(val image: Bitmap?, val failed: Boolean, val retry: () -> Unit)
+
+@Composable
+private fun readerPage(
+    cache: ReaderPageCache,
+    page: Int,
+    focused: Boolean,
+    beforeRetry: suspend () -> Unit,
+): ReaderPageLoad {
     var retry by remember(cache, page) { mutableIntStateOf(0) }
     var preparedRetry by remember(cache, page) { mutableIntStateOf(0) }
     var failed by remember(cache, page) { mutableStateOf(false) }
-    val image = remember(cache, page, cache.revision) { cache.peek(page) }
+    val image = cache.cached(page)
     val prepareRetry by rememberUpdatedState(beforeRetry)
     LaunchedEffect(cache, page, focused, retry, image != null) {
         if (!focused || image != null || failed) return@LaunchedEffect
@@ -329,37 +547,81 @@ private fun ReaderPage(
         failed = cache.load(page, speculative = false) == null
     }
 
+    return ReaderPageLoad(image, failed) {
+        failed = false
+        retry++
+    }
+}
+
+private fun readerControlsLabel(visible: Boolean): String = if (visible) "隐藏阅读工具栏" else "显示阅读工具栏"
+
+@Composable
+private fun ReaderToolbarTouchTarget(show: Boolean, onToggle: () -> Unit, wholeHeight: Boolean = false) {
+    val label = readerControlsLabel(show)
+    Box(
+        Modifier.fillMaxWidth(ReaderStyle.centerTapArea)
+            .then(if (wholeHeight) Modifier.fillMaxHeight() else Modifier.fillMaxHeight(ReaderStyle.centerTapArea))
+            .semantics { contentDescription = label }
+            .clickable(interactionSource = null, indication = null, onClickLabel = label, onClick = onToggle),
+    )
+}
+
+@Composable
+private fun ReaderPageStatus(load: ReaderPageLoad) {
+    if (load.failed) {
+        Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.padding(ReaderStyle.smallPadding)) {
+            Text("这一页加载失败", color = ReaderStyle.ink)
+            TextButton(onClick = load.retry) { Text("重试本页", color = ReaderStyle.ink) }
+        }
+    } else CircularProgressIndicator(color = ReaderStyle.ink)
+}
+
+@Composable
+private fun SpreadReaderPage(
+    pages: List<Int>,
+    focused: Boolean,
+    cache: ReaderPageCache,
+    preferences: PocketReaderPreferences,
+    showControls: Boolean,
+    beforeRetry: suspend (Int) -> Unit,
+    onToggle: () -> Unit,
+) {
+    val pair = if (preferences.rightToLeft) pages.asReversed() else pages
+    val first = readerPage(cache, pair[0], focused) { beforeRetry(pair[0]) }
+    val second = readerPage(cache, pair[1], focused) { beforeRetry(pair[1]) }
     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-        // Keep the tap region inside the pager item, behind any interactive error affordance.
-        val controlsLabel = if (controlsVisible) "隐藏阅读工具栏" else "显示阅读工具栏"
-        Box(
-            Modifier.fillMaxSize(ReaderStyle.centerTapArea)
-                .semantics { contentDescription = controlsLabel }
-                .clickable(
-                    interactionSource = null,
-                    indication = null,
-                    onClickLabel = controlsLabel,
-                    onClick = onToggleControls,
-                ),
-        )
-        when {
-            image == null && failed -> Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                Text("这一页加载失败", color = ReaderStyle.ink)
-                TextButton(onClick = {
-                    failed = false
-                    retry++
-                }) { Text("重试本页", color = ReaderStyle.ink) }
+        ReaderToolbarTouchTarget(showControls, onToggle)
+        val left = first.image
+        val right = second.image
+        if (pair.any { it in cache.separatedPages }) {
+            // Keep wide scans and failed pages out of a pair while an active swipe settles.
+            CircularProgressIndicator(color = ReaderStyle.ink)
+        } else if (left != null && right != null) {
+            BoxWithConstraints(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                val leftAspect = left.width.toFloat() / left.height
+                val rightAspect = right.width.toFloat() / right.height
+                val naturalHeight = maxWidth / (leftAspect + rightAspect)
+                val height = when (preferences.fit) {
+                    PocketReaderFit.Width -> naturalHeight
+                    PocketReaderFit.Original -> minOf(maxHeight, naturalHeight,
+                        with(LocalDensity.current) { minOf(left.height, right.height).toDp() })
+                    else -> minOf(maxHeight, naturalHeight)
+                }
+                val scrolling = if (height > maxHeight) Modifier.verticalScroll(rememberScrollState()) else Modifier
+                Column(scrolling) {
+                    Row {
+                        Image(remember(left) { left.asImageBitmap() }, "第 ${pair[0] + 1} 页",
+                            Modifier.width(height * leftAspect).height(height))
+                        Image(remember(right) { right.asImageBitmap() }, "第 ${pair[1] + 1} 页",
+                            Modifier.width(height * rightAspect).height(height))
+                    }
+                }
             }
-            image == null -> CircularProgressIndicator(color = ReaderStyle.ink)
-            else -> {
-                val bitmap = remember(image) { image.asImageBitmap() }
-                ReaderArtwork(bitmap, page, fit, controlsLabel, onToggleControls)
-                val reportDisplayed by rememberUpdatedState(onDisplayed)
-                LaunchedEffect(settled, bitmap) {
-                    if (settled) {
-                        withFrameNanos { }
-                        delay(ReaderStyle.positionSettleMillis)
-                        reportDisplayed()
+        } else {
+            Row(Modifier.fillMaxSize(), verticalAlignment = Alignment.CenterVertically) {
+                for (load in listOf(first, second)) {
+                    Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
+                        if (load.image == null) ReaderPageStatus(load)
                     }
                 }
             }
@@ -467,6 +729,8 @@ private fun ReaderFooter(
     page: Int,
     pageCount: Int,
     rightToLeft: Boolean,
+    previous: Int?,
+    next: Int?,
     onPageSelected: (Int) -> Unit,
     modifier: Modifier,
     onComplete: (() -> Unit)?,
@@ -484,14 +748,14 @@ private fun ReaderFooter(
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
                 CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
-                    val leftTarget = if (rightToLeft) page + 1 else page - 1
-                    val rightTarget = if (rightToLeft) page - 1 else page + 1
+                    val leftTarget = if (rightToLeft) next else previous
+                    val rightTarget = if (rightToLeft) previous else next
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         ReaderPageAction(
                             label = if (rightToLeft) "下一页" else "上一页",
                             pointsLeft = true,
-                            enabled = leftTarget in 0 until pageCount,
-                            onClick = { onPageSelected(leftTarget) },
+                            enabled = leftTarget != null,
+                            onClick = { leftTarget?.let(onPageSelected) },
                         )
                         Column(Modifier.weight(1f).padding(horizontal = ReaderStyle.compactPadding),
                             horizontalAlignment = Alignment.CenterHorizontally) {
@@ -524,8 +788,8 @@ private fun ReaderFooter(
                         ReaderPageAction(
                             label = if (rightToLeft) "上一页" else "下一页",
                             pointsLeft = false,
-                            enabled = rightTarget in 0 until pageCount,
-                            onClick = { onPageSelected(rightTarget) },
+                            enabled = rightTarget != null,
+                            onClick = { rightTarget?.let(onPageSelected) },
                         )
                     }
                 }
@@ -617,13 +881,21 @@ private class ReaderPageCache(
     private val speculativeSlot = Semaphore(1)
     private val requests = mutableMapOf<Int, Request>()
     private val failedVisiblePages = mutableSetOf<Int>()
+    private val dimensions = mutableStateMapOf<Int, IntSize>()
     private val images = object : LruCache<Int, Bitmap>(48 * 1024 * 1024) {
         override fun sizeOf(key: Int, value: Bitmap) = value.allocationByteCount
     }
     var revision by mutableIntStateOf(0)
         private set
+    var separatedPages by mutableStateOf(emptySet<Int>())
+        private set
 
-    fun peek(page: Int): Bitmap? = images.get(page)
+    private fun peek(page: Int): Bitmap? = images.get(page)
+
+    @Composable
+    fun cached(page: Int): Bitmap? = remember(this, page, revision) { peek(page) }
+
+    fun pageDimensions(page: Int): IntSize? = dimensions[page]
 
     suspend fun load(page: Int, speculative: Boolean): Bitmap? {
         peek(page)?.let {
@@ -644,7 +916,10 @@ private class ReaderPageCache(
             coroutineContext.ensureActive()
             return null
         }
-        if (image == null && !speculative) failedVisiblePages.add(page)
+        if (image == null && !speculative) {
+            failedVisiblePages.add(page)
+            separatedPages = separatedPages + page
+        }
         return image
     }
 
@@ -668,6 +943,8 @@ private class ReaderPageCache(
                     decode(page)?.also { image ->
                         ensureActive()
                         images.put(page, image)
+                        dimensions[page] = IntSize(image.width, image.height)
+                        if (image.width > image.height) separatedPages = separatedPages + page
                         revision++
                         trace(page, "decoded")
                     }

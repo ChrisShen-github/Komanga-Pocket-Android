@@ -81,7 +81,7 @@ import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-internal fun KomgaServerSheet(model: PocketModel, onDismiss: () -> Unit) {
+internal fun KomgaServerSheet(model: PocketModel, editingServerId: String? = null, onDismiss: () -> Unit) {
     val colors = MaterialTheme.colorScheme
     val canDismiss = !model.connecting
     val sheetState = rememberModalBottomSheetState(
@@ -132,6 +132,7 @@ internal fun KomgaServerSheet(model: PocketModel, onDismiss: () -> Unit) {
                 val top = if (maxHeight < 410.dp) PocketMetrics.md else 38.dp
                 KomgaServerForm(
                     model,
+                    editingServerId,
                     Modifier.widthIn(max = 460.dp).fillMaxWidth().verticalScroll(rememberScrollState())
                         .padding(horizontal = PocketMetrics.gutter).padding(top = top, bottom = PocketMetrics.xl),
                 )
@@ -141,11 +142,11 @@ internal fun KomgaServerSheet(model: PocketModel, onDismiss: () -> Unit) {
 }
 
 @Composable
-private fun KomgaServerForm(model: PocketModel, modifier: Modifier) {
-    val saved = model.savedServer?.credentials
-    var address by rememberSaveable { mutableStateOf(saved?.address.orEmpty()) }
-    var auth by rememberSaveable { mutableStateOf(saved?.auth ?: KomgaAuth.Password) }
-    var username by rememberSaveable { mutableStateOf(saved?.username.orEmpty()) }
+private fun KomgaServerForm(model: PocketModel, editingServerId: String?, modifier: Modifier) {
+    val saved = model.savedServers.firstOrNull { it.id == editingServerId }?.credentials
+    var address by rememberSaveable(editingServerId) { mutableStateOf(saved?.address.orEmpty()) }
+    var auth by rememberSaveable(editingServerId) { mutableStateOf(saved?.auth ?: KomgaAuth.Password) }
+    var username by rememberSaveable(editingServerId) { mutableStateOf(saved?.username.orEmpty()) }
     var secret by remember(auth) { mutableStateOf("") }
     val passwordLogin = auth == KomgaAuth.Password
     val busy = model.connecting

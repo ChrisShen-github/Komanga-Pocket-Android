@@ -2,7 +2,7 @@
 
 连接自建 Komga 的原生 Android 漫画阅读器。本目录是独立的 Kotlin 与 Jetpack Compose 工程。
 
-当前预览版为 `0.1.3-preview`（Build 4），对照 iOS 0.1.11 调整了漫画库、作品详情、阅读器和「我的」。支持连接自建 Komga、搜索漫画、打开章节、在线阅读和同步进度。内置与 iOS 相同的演示漫画库可单独打开。[页面对应与开发计划](docs/first-round.md)
+当前预览版为 `0.1.4-preview`（Build 5）。支持多服务器、漫画库筛选和布局、阅读历史、统计、收藏夹、双页、连续滚动和离线下载。内置与 iOS 相同的演示漫画库可单独打开。[页面对应与开发计划](docs/first-round.md)
 
 在 Android Studio 中打开本目录，完成 Gradle 同步后运行 `app`。也可以在 PowerShell 执行 `.\gradlew.bat :app:assembleDebug :app:lintDebug`。CLI 需要可用的 JDK 和 Android SDK，实际编译版本见 `app/build.gradle.kts`。
 

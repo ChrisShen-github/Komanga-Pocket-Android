@@ -13,6 +13,8 @@ import java.time.Instant
 import java.time.OffsetDateTime
 import java.time.format.DateTimeParseException
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 
 internal data class KomgaSyncResult(val conflict: KomgaSyncConflict? = null, val pending: Boolean = false)
 
@@ -26,11 +28,14 @@ internal data class KomgaSyncConflict(
 
 internal class KomgaReadingSync(context: Context, scope: String, private val client: KomgaClient) {
     private val preferences = context.applicationContext.getSharedPreferences("komga_reading_v1_$scope", Context.MODE_PRIVATE)
-    private val updates = Mutex()
-    private val network = Mutex()
+    private val mutexes = locks.computeIfAbsent(scope) { ScopeLocks() }
+    private val epoch = mutexes.epoch.get()
+    private val updates = mutexes.updates
+    private val network = mutexes.network
 
     fun current(book: KomgaBook): KomgaProgress? {
-        val saved = entry(book.id)?.takeIf { it.pageCount == book.pageCount } ?: return book.progress
+        if (mutexes.epoch.get() != epoch) return book.progress
+        val saved = entry(book.id)?.takeIf { it.matchesVersion(book) } ?: return book.progress
         val catalog = book.progress
         if (!saved.pending && catalog?.readDate.asInstant().isLaterThan(saved.baseline?.readDate.asInstant())) {
             return catalog
@@ -40,10 +45,15 @@ internal class KomgaReadingSync(context: Context, scope: String, private val cli
         return position.copy(completed = completed)
     }
 
+    fun localResume(book: KomgaBook): KomgaProgress? {
+        val saved = entry(book.id)?.takeIf { mutexes.epoch.get() == epoch && it.matchesVersion(book) }
+        return if (saved == null) book.progress else saved.position
+    }
+
     suspend fun prepare(book: KomgaBook): KomgaProgress? = network.withLock {
         val result = attempt { client.progress(book.id) }
         readingOperation {
-            val saved = entry(book.id)?.takeIf { it.pageCount == book.pageCount }
+            val saved = entry(book.id)?.takeIf { it.matchesVersion(book) }
             if (result.isFailure || saved?.pending == true) {
                 return@readingOperation if (saved == null) book.progress else saved.position
             }
@@ -51,7 +61,8 @@ internal class KomgaReadingSync(context: Context, scope: String, private val cli
             val remote = result.getOrNull()
             if (saved?.rereading == true && saved.baseline == remote) return@readingOperation saved.position
             val position = remote?.takeIf { it.page in 1..book.pageCount }
-            save(book.id, ReadingRecord(book.title, book.pageCount, position, remote, baselineKnown = true))
+            save(book.id, ReadingRecord(book.title, book.pageCount, position, remote,
+                baselineKnown = true, revision = book.revision))
             position
         }
     }
@@ -59,9 +70,9 @@ internal class KomgaReadingSync(context: Context, scope: String, private val cli
     suspend fun record(book: KomgaBook, page: Int, completed: Boolean = false) {
         if (page !in 1..book.pageCount) return
         readingOperation {
-            val previous = entry(book.id)?.takeIf { it.pageCount == book.pageCount }
+            val previous = entry(book.id)?.takeIf { it.matchesVersion(book) }
             val position = KomgaProgress(page, completed && page == book.pageCount)
-            if (previous?.position.matches(position)) return@readingOperation
+            if (previous?.position.matches(position) && previous?.revision == book.revision) return@readingOperation
             if (previous?.pending == true && previous.position?.completed == true && !position.completed) return@readingOperation
 
             val baselineKnown = previous?.baselineKnown == true || book.progress != null
@@ -77,6 +88,7 @@ internal class KomgaReadingSync(context: Context, scope: String, private val cli
                     baselineKnown = baselineKnown,
                     pending = !rereading && (previous?.pending == true || !baseline.matches(position)),
                     rereading = rereading,
+                    revision = book.revision,
                 ),
             )
         }
@@ -97,20 +109,28 @@ internal class KomgaReadingSync(context: Context, scope: String, private val cli
     }
 
     suspend fun resolve(conflict: KomgaSyncConflict, keepLocal: Boolean): KomgaSyncResult = network.withLock {
-        val result = attempt { client.progress(conflict.bookId) }
+        val pending = readingOperation { entry(conflict.bookId) } ?: return@withLock KomgaSyncResult()
+        val result = attempt { lookup(conflict.bookId, pending) }
         if (result.isFailure) return@withLock KomgaSyncResult(conflict = conflict, pending = true)
 
-        val remote = result.getOrNull()
+        val state = result.getOrThrow()
+        if (state.replaced) {
+            finishObsolete(conflict.bookId, pending)
+            return@withLock KomgaSyncResult(pending = readingOperation { pendingBooks().isNotEmpty() })
+        }
+        val remote = state.progress
         val replacement = readingOperation {
             val saved = entry(conflict.bookId) ?: return@readingOperation null
             if (!saved.canWrite) return@readingOperation null
+            if (!saved.sameGeneration(pending)) return@readingOperation null
             if (saved.token != conflict.token || remote != conflict.remote) {
                 return@readingOperation saved.conflict(conflict.bookId, remote)
             }
 
             if (!keepLocal) {
                 val position = remote?.takeIf { it.page in 1..saved.pageCount }
-                save(conflict.bookId, ReadingRecord(saved.title, saved.pageCount, position, remote, baselineKnown = true))
+                save(conflict.bookId, ReadingRecord(saved.title, saved.pageCount, position, remote,
+                    baselineKnown = true, revision = saved.revision))
             } else {
                 val rereading = remote?.completed == true && saved.position?.completed != true
                 save(conflict.bookId, saved.copy(baseline = remote, baselineKnown = true, pending = !rereading, rereading = rereading))
@@ -123,15 +143,21 @@ internal class KomgaReadingSync(context: Context, scope: String, private val cli
     }
 
     private suspend fun syncBook(bookId: String): KomgaSyncResult? {
-        if (readingOperation { entry(bookId)?.canWrite != true }) return null
-        val result = attempt { client.progress(bookId) }
+        val pending = readingOperation { entry(bookId)?.takeIf { it.canWrite } } ?: return null
+        val result = attempt { lookup(bookId, pending) }
         if (result.isFailure) return KomgaSyncResult(pending = true)
-        val remote = result.getOrNull()
+        val state = result.getOrThrow()
+        if (state.replaced) {
+            finishObsolete(bookId, pending)
+            return null
+        }
+        val remote = state.progress
 
         val saved = readingOperation { entry(bookId)?.takeIf { it.canWrite } } ?: return null
+        if (!saved.sameGeneration(pending)) return KomgaSyncResult(pending = true)
         val position = requireNotNull(saved.position)
         if (remote.matches(position)) {
-            confirm(bookId, remote)
+            confirm(bookId, remote, saved)
             return null
         }
         val baselineMatches = if (saved.baselineKnown) remote == saved.baseline else remote == null
@@ -148,14 +174,29 @@ internal class KomgaReadingSync(context: Context, scope: String, private val cli
         val receipt = written.getOrNull()
         if (!receipt.matches(position)) {
             val latest = readingOperation { entry(bookId)?.takeIf { it.canWrite } }
-            return KomgaSyncResult(conflict = latest?.conflict(bookId, receipt), pending = latest != null)
+            return KomgaSyncResult(conflict = latest?.takeIf { it.sameGeneration(saved) }?.conflict(bookId, receipt),
+                pending = latest != null)
         }
-        confirm(bookId, receipt)
+        confirm(bookId, receipt, saved)
         return null
     }
 
-    private suspend fun confirm(bookId: String, remote: KomgaProgress?) = readingOperation {
+    private suspend fun lookup(bookId: String, record: ReadingRecord): RemoteState {
+        val revision = record.revision
+        val chapter = client.book(bookId)
+        if (revision != null && chapter.revision == null) throw KomgaException("无法确认服务器章节版本，请稍后同步。")
+        return RemoteState(chapter.progress,
+            revision != null && chapter.revision != revision || chapter.pageCount != record.pageCount)
+    }
+
+    private suspend fun finishObsolete(bookId: String, expected: ReadingRecord) = readingOperation {
+        val latest = entry(bookId)
+        if (latest?.token == expected.token) save(bookId, latest.copy(pending = false))
+    }
+
+    private suspend fun confirm(bookId: String, remote: KomgaProgress?, expected: ReadingRecord) = readingOperation {
         val latest = entry(bookId) ?: return@readingOperation
+        if (!latest.sameGeneration(expected)) return@readingOperation
         val position = latest.position
         val matches = position != null && remote.matches(position)
         val rereading = latest.rereading || remote?.completed == true && position?.completed != true
@@ -187,13 +228,17 @@ internal class KomgaReadingSync(context: Context, scope: String, private val cli
             .put("pending", record.pending)
             .put("rereading", record.rereading)
             .put("token", record.token)
+            .put("revision", record.revision)
         if (!preferences.edit().putString(bookId, json.toString()).commit()) {
             throw KomgaStoreException("无法保存本机阅读进度。")
         }
     }
 
     private suspend fun <T> readingOperation(action: () -> T): T = updates.withLock {
-        withContext(Dispatchers.IO) { action() }
+        withContext(Dispatchers.IO) {
+            if (mutexes.epoch.get() != epoch) throw CancellationException("Komga account was removed")
+            action()
+        }
     }
 
     private data class ReadingRecord(
@@ -205,15 +250,38 @@ internal class KomgaReadingSync(context: Context, scope: String, private val cli
         val pending: Boolean = false,
         val rereading: Boolean = false,
         val token: String = UUID.randomUUID().toString(),
+        val revision: String? = null,
     ) {
         // Sending an unfinished final page can mark it complete on Komga.
         val canWrite: Boolean get() = pending && position != null && (position.completed || position.page < pageCount)
 
         fun conflict(bookId: String, remote: KomgaProgress?) =
             KomgaSyncConflict(bookId, title, requireNotNull(position), remote, token)
+
+        fun matchesVersion(book: KomgaBook): Boolean =
+            pageCount == book.pageCount && (revision == null || revision == book.revision)
+
+        fun sameGeneration(other: ReadingRecord): Boolean = pageCount == other.pageCount && revision == other.revision
     }
 
+    private class ScopeLocks(val updates: Mutex = Mutex(), val network: Mutex = Mutex(), val epoch: AtomicLong = AtomicLong())
+    private data class RemoteState(val progress: KomgaProgress?, val replaced: Boolean)
+
     companion object {
+        private val locks = ConcurrentHashMap<String, ScopeLocks>()
+
+        suspend fun discard(context: Context, scope: String) {
+            val mutexes = locks.computeIfAbsent(scope) { ScopeLocks() }
+            mutexes.network.withLock {
+                mutexes.updates.withLock {
+                    withContext(Dispatchers.IO) {
+                        mutexes.epoch.incrementAndGet()
+                        context.deleteSharedPreferences("komga_reading_v1_$scope")
+                    }
+                }
+            }
+        }
+
         fun scope(address: String, userId: String): String {
             val digest = MessageDigest.getInstance("SHA-256").digest("$address\u0000$userId".toByteArray())
             return Base64.encodeToString(digest, Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
@@ -235,6 +303,7 @@ internal class KomgaReadingSync(context: Context, scope: String, private val cli
                     pending = json.getBoolean("pending"),
                     rereading = json.getBoolean("rereading"),
                     token = json.getString("token"),
+                    revision = json.optString("revision").takeIf { !json.isNull("revision") && it.isNotBlank() },
                 )
             }.getOrNull()
         }

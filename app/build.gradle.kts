@@ -13,12 +13,19 @@ android {
         applicationId = "com.chrisshen.komangapocket.android"
         minSdk = 26
         targetSdk = 36
-        versionCode = 4
-        versionName = "0.1.3-preview"
+        versionCode = 5
+        versionName = "0.1.4-preview"
     }
 
     buildFeatures {
         compose = true
+    }
+
+    buildTypes {
+        debug {
+            // Exercise destructive test cases on the same device in a separate app sandbox.
+            if (providers.gradleProperty("pocketQa").isPresent) applicationIdSuffix = ".qa"
+        }
     }
 
     compileOptions {

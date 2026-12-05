@@ -1,6 +1,5 @@
 package com.chrisshen.komangapocket.android
 
-import android.net.Uri
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -14,6 +13,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
@@ -22,6 +22,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.MoreHoriz
 import androidx.compose.material.icons.filled.UnfoldMore
@@ -34,6 +35,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -59,6 +61,9 @@ import androidx.compose.ui.unit.Dp
 
 internal enum class PocketAccountPage(val title: String) {
     Servers("服务器"),
+    History("阅读历史"),
+    Statistics("本机阅读统计"),
+    Downloads("下载"),
     Appearance("外观"),
     Reader("阅读偏好"),
     About("关于"),
@@ -72,6 +77,7 @@ internal fun PocketAccount(
     onConnect: () -> Unit,
     onDemo: () -> Unit,
     onPage: (PocketAccountPage) -> Unit,
+    onFavorites: () -> Unit,
 ) {
     val saved = model?.savedServer
     val colors = MaterialTheme.colorScheme
@@ -96,6 +102,10 @@ internal fun PocketAccount(
                 AccountRow("检查连接", accent = true, enabled = !busy, onClick = model::reconnect)
             } else {
                 AccountRow("添加 Komga 服务器", accent = true, enabled = model != null && !busy, onClick = onConnect)
+                if (model?.savedServers?.isNotEmpty() == true) {
+                    AccountDivider()
+                    AccountLink("管理服务器") { onPage(PocketAccountPage.Servers) }
+                }
                 if (!demo) {
                     AccountDivider()
                     AccountRow("浏览演示漫画库", accent = true, enabled = !busy, onClick = onDemo)
@@ -107,13 +117,23 @@ internal fun PocketAccount(
                     modifier = Modifier.padding(PocketMetrics.md))
             }
         }
-        if (model?.syncConflict != null || model?.syncPending == true) {
+        if (model != null && (saved != null || model.syncConflict != null || model.syncPending)) {
             AccountGroup("阅读") {
+                if (saved != null) {
+                    AccountLink("阅读历史") { onPage(PocketAccountPage.History) }
+                    AccountDivider()
+                    AccountLink("阅读统计") { onPage(PocketAccountPage.Statistics) }
+                    AccountDivider()
+                    AccountLink("下载") { onPage(PocketAccountPage.Downloads) }
+                    AccountDivider()
+                    AccountRow("我的收藏", accent = true, onClick = onFavorites)
+                }
                 if (model.syncConflict != null) {
+                    if (saved != null) AccountDivider()
                     AccountRow("处理不同的阅读位置", accent = true, onClick = model::presentConflict)
                 }
                 if (model.syncPending) {
-                    if (model.syncConflict != null) AccountDivider()
+                    if (saved != null || model.syncConflict != null) AccountDivider()
                     AccountRow("重试同步", accent = true, onClick = model::flushProgress)
                 }
             }
@@ -134,13 +154,20 @@ internal fun PocketAccountDestination(
     scrollClearance: Dp,
     model: PocketModel,
     onBack: () -> Unit,
-    onConnect: () -> Unit,
+    onConnect: (String?) -> Unit,
 ) {
     Column(Modifier.widthIn(max = PocketMetrics.accountMax).fillMaxWidth()) {
         AccountTitleBar(page.title, onBack = onBack)
+        if (page == PocketAccountPage.History || page == PocketAccountPage.Downloads) {
+            if (page == PocketAccountPage.History) PocketReadingHistory(model, scrollClearance)
+            else PocketDownloadList(model, scrollClearance)
+            return@Column
+        }
         AccountColumn(scrollClearance) {
             when (page) {
                 PocketAccountPage.Servers -> ServerSettings(model, onConnect)
+                PocketAccountPage.Statistics -> PocketReadingStatistics(model.localCollection.shelf)
+                PocketAccountPage.History, PocketAccountPage.Downloads -> Unit
                 PocketAccountPage.Appearance -> AccountGroup {
                     AccountPicker("主题", model.settings.appearance, PocketAppearance.entries,
                         PocketAppearance::label, model.settings::updateAppearance)
@@ -153,7 +180,7 @@ internal fun PocketAccountDestination(
 }
 
 @Composable
-private fun AccountTitleBar(title: String, onBack: (() -> Unit)? = null, onDone: (() -> Unit)? = null) {
+internal fun AccountTitleBar(title: String, onBack: (() -> Unit)? = null, onDone: (() -> Unit)? = null) {
     val colors = MaterialTheme.colorScheme
     Box(Modifier.fillMaxWidth().padding(horizontal = PocketMetrics.md, vertical = PocketMetrics.xs)
         .heightIn(min = PocketMetrics.touch)) {
@@ -176,54 +203,97 @@ private fun AccountTitleBar(title: String, onBack: (() -> Unit)? = null, onDone:
 }
 
 @Composable
-private fun ServerSettings(model: PocketModel, onConnect: () -> Unit) {
-    val server = model.savedServer
+private fun ServerSettings(model: PocketModel, onConnect: (String?) -> Unit) {
+    val activeServerId = model.savedServer?.id
     val colors = MaterialTheme.colorScheme
-    var menuOpen by remember { mutableStateOf(false) }
-    var confirmRemoval by rememberSaveable { mutableStateOf(false) }
+    var menuServerId by remember { mutableStateOf<String?>(null) }
+    var renameServerId by rememberSaveable { mutableStateOf<String?>(null) }
+    var removeServerId by rememberSaveable { mutableStateOf<String?>(null) }
+    var nickname by rememberSaveable { mutableStateOf("") }
     AccountGroup {
-        if (server != null) {
-            Row(
-                Modifier.fillMaxWidth().heightIn(min = PocketMetrics.accountRow).padding(
-                    start = PocketMetrics.md, top = PocketMetrics.xs, bottom = PocketMetrics.xs,
-                ),
-                horizontalArrangement = Arrangement.spacedBy(PocketMetrics.xs),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(PocketMetrics.xxs)) {
-                    Text(server.displayName, style = MaterialTheme.typography.titleMedium)
-                    Text(server.identity.name, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
-                }
-                if (model.online != null) Icon(Icons.Filled.Check, "当前服务器", tint = colors.primary)
-                Box {
-                    IconButton(onClick = { menuOpen = true }, enabled = !model.connecting) {
-                        Icon(Icons.Filled.MoreHoriz, "服务器操作")
+        for (server in model.savedServers) {
+            val current = server.id == activeServerId
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Row(
+                    Modifier.weight(1f).heightIn(min = PocketMetrics.accountRow)
+                        .selectable(selected = current, enabled = !model.connecting,
+                            role = Role.RadioButton, onClick = { model.selectServer(server.id) })
+                        .padding(start = PocketMetrics.md, top = PocketMetrics.sm, bottom = PocketMetrics.sm),
+                    horizontalArrangement = Arrangement.spacedBy(PocketMetrics.sm),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(PocketMetrics.xxs)) {
+                        Text(server.displayName, style = MaterialTheme.typography.titleMedium)
+                        Text(server.identity.name, style = MaterialTheme.typography.bodySmall,
+                            color = colors.onSurfaceVariant)
                     }
-                    DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                    if (current) Icon(Icons.Filled.Check, "当前服务器", tint = colors.primary)
+                }
+                Box {
+                    IconButton(onClick = { menuServerId = server.id }, enabled = !model.connecting) {
+                        Icon(Icons.Filled.MoreHoriz, "${server.displayName}的服务器操作")
+                    }
+                    DropdownMenu(expanded = menuServerId == server.id, onDismissRequest = { menuServerId = null }) {
+                        DropdownMenuItem(text = { Text("重命名") }, onClick = {
+                            menuServerId = null
+                            renameServerId = server.id
+                            nickname = server.nickname
+                        })
+                        DropdownMenuItem(text = { Text("编辑连接") }, onClick = {
+                            menuServerId = null
+                            onConnect(server.id)
+                        })
                         DropdownMenuItem(text = { Text("移除连接", color = colors.error) }, onClick = {
-                            menuOpen = false
-                            confirmRemoval = true
+                            menuServerId = null
+                            removeServerId = server.id
                         })
                     }
                 }
             }
             AccountDivider()
         }
-        AccountRow(if (server == null) "添加 Komga 服务器" else "更换服务器",
-            accent = true, enabled = !model.connecting, onClick = onConnect)
+        Row(
+            Modifier.fillMaxWidth().background(colors.settingsPaper)
+                .clickable(enabled = !model.connecting, role = Role.Button, onClick = { onConnect(null) })
+                .heightIn(min = PocketMetrics.accountRow).padding(horizontal = PocketMetrics.md),
+            horizontalArrangement = Arrangement.spacedBy(PocketMetrics.sm),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            val tint = if (model.connecting) colors.onSurfaceVariant else colors.primary
+            Icon(Icons.Filled.Add, contentDescription = null, tint = tint)
+            Text("新增服务器", style = MaterialTheme.typography.bodyLarge, color = tint)
+        }
     }
-    if (confirmRemoval && server != null) {
+    model.serverManagementError?.let { error ->
+        Text(error, style = MaterialTheme.typography.bodyMedium, color = colors.error,
+            modifier = Modifier.padding(horizontal = PocketMetrics.md))
+    }
+    renameServerId?.let { id ->
         AlertDialog(
-            onDismissRequest = { confirmRemoval = false },
+            onDismissRequest = { renameServerId = null },
+            title = { Text("服务器名称") },
+            text = {
+                OutlinedTextField(value = nickname, onValueChange = { nickname = it },
+                    singleLine = true, label = { Text("昵称") })
+            },
+            confirmButton = {
+                TextButton(onClick = { model.renameServer(id, nickname); renameServerId = null }) { Text("保存") }
+            },
+            dismissButton = { TextButton(onClick = { renameServerId = null }) { Text("取消") } },
+        )
+    }
+    model.savedServers.firstOrNull { it.id == removeServerId }?.let { server ->
+        AlertDialog(
+            onDismissRequest = { removeServerId = null },
             title = { Text("移除连接？") },
-            text = { Text("会移除「${server.displayName}」在此设备上保存的登录信息。") },
+            text = { Text("会移除「${server.displayName}」在此设备上的登录信息、下载、收藏和阅读记录。") },
             confirmButton = {
                 TextButton(onClick = {
-                    confirmRemoval = false
-                    model.disconnect()
+                    removeServerId = null
+                    model.removeServer(server.id)
                 }) { Text("移除连接", color = colors.error) }
             },
-            dismissButton = { TextButton(onClick = { confirmRemoval = false }) { Text("取消") } },
+            dismissButton = { TextButton(onClick = { removeServerId = null }) { Text("取消") } },
         )
     }
 }
@@ -243,7 +313,7 @@ internal fun PocketReaderSettingsSheet(settings: PocketSettings, onDismiss: () -
             val reader = settings.reader
             val paper = MaterialTheme.colorScheme.settingsPaper
             AccountColumn(PocketMetrics.md) {
-                AccountGroup("阅读模式", paper) { AccountRow("模式", "单页") }
+                AccountGroup("阅读模式", paper) { ReaderModePicker("模式", settings) }
                 AccountGroup("阅读方向", paper) {
                     AccountPicker("漫画翻页", reader.rightToLeft, listOf(true, false),
                         { if (it) "从右向左" else "从左向右" }) {
@@ -263,7 +333,7 @@ internal fun PocketReaderSettingsSheet(settings: PocketSettings, onDismiss: () -
 private fun ReaderPreferenceRows(settings: PocketSettings) {
     val reader = settings.reader
     AccountGroup(paper = MaterialTheme.colorScheme.settingsPaper) {
-        AccountRow("阅读模式", "单页")
+        ReaderModePicker("阅读模式", settings)
         AccountDivider()
         ReaderFitPicker(settings)
         AccountDivider()
@@ -275,6 +345,14 @@ private fun ReaderPreferenceRows(settings: PocketSettings) {
         )
         AccountDivider()
         ReadAheadPicker(settings)
+    }
+}
+
+@Composable
+private fun ReaderModePicker(label: String, settings: PocketSettings) {
+    val reader = settings.reader
+    AccountPicker(label, reader.mode, PocketReaderMode.entries, PocketReaderMode::label) {
+        settings.updateReader(reader.copy(mode = it))
     }
 }
 
@@ -310,7 +388,7 @@ private fun AboutSettings() {
 }
 
 @Composable
-private fun AccountColumn(scrollClearance: Dp, content: @Composable ColumnScope.() -> Unit) {
+internal fun AccountColumn(scrollClearance: Dp, content: @Composable ColumnScope.() -> Unit) {
     Column(
         Modifier.widthIn(max = PocketMetrics.accountMax).fillMaxWidth().verticalScroll(rememberScrollState())
             .padding(start = PocketMetrics.md, end = PocketMetrics.md, top = PocketMetrics.sm,
@@ -321,7 +399,7 @@ private fun AccountColumn(scrollClearance: Dp, content: @Composable ColumnScope.
 }
 
 @Composable
-private fun AccountGroup(
+internal fun AccountGroup(
     title: String? = null,
     paper: Color = MaterialTheme.colorScheme.surface,
     content: @Composable ColumnScope.() -> Unit,
@@ -340,12 +418,12 @@ private fun AccountGroup(
 }
 
 @Composable
-private fun AccountDivider() {
+internal fun AccountDivider() {
     HorizontalDivider(Modifier.padding(horizontal = PocketMetrics.md), color = MaterialTheme.colorScheme.outlineVariant)
 }
 
 @Composable
-private fun AccountLink(label: String, onClick: () -> Unit) {
+internal fun AccountLink(label: String, onClick: () -> Unit) {
     AccountRow(label, onClick = onClick) {
         Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
     }
@@ -374,7 +452,7 @@ private fun <T> AccountPicker(label: String, choice: T, options: List<T>, text: 
 }
 
 @Composable
-private fun AccountRow(
+internal fun AccountRow(
     label: String,
     value: String? = null,
     accent: Boolean = false,
@@ -411,6 +489,3 @@ private fun AccountRow(
         trailing?.invoke()
     }
 }
-
-private val SavedKomgaServer.displayName: String
-    get() = Uri.parse(credentials.address).encodedAuthority ?: credentials.address

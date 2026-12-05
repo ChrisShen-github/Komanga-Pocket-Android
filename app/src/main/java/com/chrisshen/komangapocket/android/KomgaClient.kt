@@ -11,16 +11,22 @@ import org.json.JSONTokener
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.net.HttpURLConnection
+import java.net.SocketException
 import java.net.SocketTimeoutException
 import java.net.URI
 import java.net.URISyntaxException
 import java.net.URLEncoder
+import java.net.UnknownHostException
 import java.util.Base64
 import java.util.Locale
 import javax.net.ssl.SSLException
 import kotlin.coroutines.CoroutineContext
 
-class KomgaException(message: String, val status: Int? = null) : IOException(message)
+class KomgaException(
+    message: String,
+    val status: Int? = null,
+    internal val isTransportFailure: Boolean = false,
+) : IOException(message)
 
 class KomgaClient(credentials: KomgaCredentials) {
     val address = canonicalAddress(credentials.address)
@@ -40,11 +46,17 @@ class KomgaClient(credentials: KomgaCredentials) {
         })
     }
 
-    suspend fun series(query: String, page: Int, sortByTitle: Boolean): KomgaSeriesPage {
+    suspend fun series(query: String, page: Int, sortByTitle: Boolean): KomgaSeriesPage =
+        seriesPage(query, page, sortByTitle, SERIES_PAGE_SIZE)
+
+    internal suspend fun catalogIndexPage(page: Int): KomgaSeriesPage =
+        seriesPage("", page, false, CATALOG_INDEX_PAGE_SIZE)
+
+    private suspend fun seriesPage(query: String, page: Int, sortByTitle: Boolean, pageSize: Int): KomgaSeriesPage {
         if (page < 0) throw KomgaException("漫画库分页无效，请刷新后重试。")
-        val search = titleOrAuthorSearch(query)
+        val search = catalogSearch(query)
         val primarySort = if (sortByTitle) "metadata.titleSort,asc" else "created,desc"
-        val parameters = paging(page, SERIES_PAGE_SIZE, listOf(primarySort, "name,asc"))
+        val parameters = paging(page, pageSize, listOf(primarySort, "name,asc"))
         val body = JSONObject().put("condition", deletedFilter())
         if (search != null) body.put("fullTextSearch", search)
         val legacyParameters = parameters + ("deleted" to "false") +
@@ -56,7 +68,7 @@ class KomgaClient(credentials: KomgaCredentials) {
         )
         val content = result.pageContent(page)
         val items = content.objects().filterNot { it.optBoolean("deleted") }.map { it.toSeries() }
-        val total = result.optLong("totalElements", page.toLong() * SERIES_PAGE_SIZE + items.size)
+        val total = result.optLong("totalElements", page.toLong() * pageSize + items.size)
         return KomgaSeriesPage(items, total.coerceIn(0L, Int.MAX_VALUE.toLong()).toInt(), result.nextPage(page, content))
     }
 
@@ -119,11 +131,15 @@ class KomgaClient(credentials: KomgaCredentials) {
         return request("api/v1/books/${validatedIdentifier(bookId)}/pages/$page", Target.Page, listOf("convert" to "jpeg"))
     }
 
-    suspend fun progress(bookId: String): KomgaProgress? {
+    suspend fun book(bookId: String): KomgaBook = bookObject(bookId).toBook()
+
+    suspend fun progress(bookId: String): KomgaProgress? = bookObject(bookId).progress()
+
+    private suspend fun bookObject(bookId: String): JSONObject {
         val book = getObject("api/v1/books/${validatedIdentifier(bookId)}", Target.Content)
         if (book.identifier("id") != bookId) invalidResponse()
         if (book.optBoolean("deleted")) throw KomgaException("这话在 Komga 上已不可用。", 404)
-        return book.progress()
+        return book
     }
 
     suspend fun writeProgress(bookId: String, page: Int, completed: Boolean) {
@@ -196,13 +212,16 @@ class KomgaClient(credentials: KomgaCredentials) {
             throw error
         } catch (_: SocketTimeoutException) {
             ensureActive()
-            throw KomgaException("连接 Komga 超时。请确认服务器在线后重试。")
+            throw KomgaException("连接 Komga 超时。请确认服务器在线后重试。", isTransportFailure = true)
         } catch (_: SSLException) {
             ensureActive()
             throw KomgaException("无法建立安全连接。请检查服务器的 HTTPS 证书。")
-        } catch (_: IOException) {
+        } catch (error: IOException) {
             ensureActive()
-            throw KomgaException("无法连接到 Komga。请检查服务器地址和网络。")
+            throw KomgaException(
+                "无法连接到 Komga。请检查服务器地址和网络。",
+                isTransportFailure = error is SocketException || error is UnknownHostException,
+            )
         }
     }
 
@@ -306,6 +325,7 @@ class KomgaClient(credentials: KomgaCredentials) {
 
     private companion object {
         const val SERIES_PAGE_SIZE = 40
+        const val CATALOG_INDEX_PAGE_SIZE = 100
         const val CHAPTER_PAGE_SIZE = 100
         const val TIMEOUT_MS = 15_000
 
@@ -378,6 +398,8 @@ private fun JSONObject.toSeries(): KomgaSeries {
     val authors = books?.optJSONArray("authors")?.objects().orEmpty()
     val writers = authors.filter { it.text("role").equals("writer", ignoreCase = true) }
     val names = writers.ifEmpty { authors }.mapNotNull { it.text("name").ifEmpty { null } }.distinct()
+    val allNames = authors.mapNotNull { it.text("name").ifEmpty { null } }.distinct()
+    val tags = (metadata.optJSONArray("tags").stringValues() + books?.optJSONArray("tags").stringValues()).distinct()
     return KomgaSeries(
         id = identifier("id"),
         title = metadata.text("title").ifEmpty { text("name") }.ifEmpty { invalidResponse() },
@@ -387,6 +409,8 @@ private fun JSONObject.toSeries(): KomgaSeries {
         bookCount = optInt("booksCount").coerceAtLeast(0),
         readCount = optInt("booksReadCount").coerceAtLeast(0),
         inProgressCount = optInt("booksInProgressCount").coerceAtLeast(0),
+        authors = allNames,
+        tags = tags,
     )
 }
 
@@ -420,11 +444,17 @@ private fun JSONObject.progress(): KomgaProgress? {
 private fun JSONObject.text(field: String): String = (opt(field) as? String)?.trim().orEmpty()
 
 // Komga indexes authors explicitly but its default series search uses only title fields.
-private fun titleOrAuthorSearch(query: String): String? {
+private fun catalogSearch(query: String): String? {
     val trimmed = query.trim().ifEmpty { return null }
     val literal = trimmed.replace("\\", "\\\\").replace("\"", "\\\"")
-    return "(title:\"$literal\" OR author:\"$literal\")"
+    return "(title:\"$literal\" OR author:\"$literal\" OR tag:\"$literal\")"
 }
+
+private fun JSONArray?.stringValues(): List<String> = this?.let { array ->
+    (0 until array.length()).mapNotNull { index ->
+        (array.opt(index) as? String)?.trim()?.takeIf(String::isNotEmpty)
+    }
+}.orEmpty()
 
 private val validIdentifier = Regex("[A-Za-z0-9_-]+")
 

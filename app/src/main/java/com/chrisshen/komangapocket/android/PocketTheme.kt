@@ -77,6 +77,7 @@ internal object PocketMetrics {
     val accountGroupRadius = 28.dp
     val accountGroupSpacing = 30.dp
     val accountMax = 560.dp
+    val historyCoverWidth = 46.dp
     val floatingNavWidth = 280.dp
     val floatingNavTabHeight = 54.dp
     val floatingNavIcon = 28.dp
