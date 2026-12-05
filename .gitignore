@@ -1,0 +1,8 @@
+.gradle/
+.agents/skills/
+.idea/
+.kotlin/
+.local-build/
+build/
+local.properties
+*.iml
