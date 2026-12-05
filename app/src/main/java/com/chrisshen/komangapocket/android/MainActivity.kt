@@ -105,8 +105,12 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.core.view.WindowCompat
 import androidx.core.content.edit
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
@@ -1033,11 +1037,37 @@ private fun PocketLibrary(
         else -> results.size.takeIf { online == null || indexedSeries != null }
     }
 
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val coverIds = remember(results) { results.map(KomgaSeries::id) }
+    LaunchedEffect(online, gridState, coverIds, lifecycle, catalogRevision) {
+        val images = online?.images ?: return@LaunchedEffect
+        if (coverIds.isEmpty()) return@LaunchedEffect
+        val positions = coverIds.withIndex().associate { it.value to it.index }
+        lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            snapshotFlow {
+                if (gridState.isScrollInProgress) null
+                else gridState.layoutInfo.visibleItemsInfo.mapNotNull { item ->
+                    (item.key as? String)?.let(positions::get)
+                }.maxOrNull()
+            }.collectLatest { lastVisible ->
+                if (lastVisible == null) return@collectLatest
+                delay(350)
+                // One request at a time for the two rows below a standard phone viewport.
+                for (index in lastVisible + 1..minOf(lastVisible + 6, coverIds.lastIndex)) {
+                    images.awaitVisibleCovers()
+                    images.prewarmCover(coverIds[index])
+                }
+            }
+        }
+    }
+
     fun openSheet(destination: CatalogSheet) {
         focusManager.clearFocus()
         keyboard?.hide()
         sheet = destination
     }
+
+    fun pageFooterKey(page: Int) = "catalog-page-$catalogRevision-$page"
 
     LaunchedEffect(focusSearch) {
         if (focusSearch) gridState.scrollToItem(0)
@@ -1056,6 +1086,23 @@ private fun PocketLibrary(
             remote.loadNext()
         }
         if (remote != null && refreshRevision == catalogRevision) refreshRevision = null
+    }
+    LaunchedEffect(remote, gridState) {
+        if (remote == null) return@LaunchedEffect
+        snapshotFlow {
+            val page = remote.nextPage
+            if (page == null || page == 0 || remote.loading || remote.error != null) {
+                null
+            } else {
+                val layoutInfo = gridState.layoutInfo
+                val contentEnd = layoutInfo.viewportEndOffset - layoutInfo.afterContentPadding
+                page.takeIf {
+                    layoutInfo.visibleItemsInfo.any { item -> item.key == pageFooterKey(page) && item.offset.y < contentEnd }
+                }
+            }
+        }.collect { page ->
+            if (page != null && remote.nextPage == page) remote.loadNext()
+        }
     }
     BoxWithConstraints(Modifier.widthIn(max = PocketMetrics.libraryMax).fillMaxSize()) {
         val textScale = LocalDensity.current.fontScale
@@ -1167,15 +1214,16 @@ private fun PocketLibrary(
                         }
                     }
                 }
-                if (remote != null && remote.nextPage != null) {
-                    item(key = "catalog-page", span = { GridItemSpan(maxLineSpan) }) {
+                val nextPage = remote?.nextPage
+                if (remote != null && nextPage != null) {
+                    item(key = pageFooterKey(nextPage), span = { GridItemSpan(maxLineSpan) }) {
                         val error = remote.error
-                        if (error != null) {
-                            PocketRetry(error) { coroutineScope.launch { remote.loadNext() } }
-                        } else {
-                            PocketLoading(if (remote.nextPage == 0) "正在加载漫画库" else "正在加载更多作品")
-                            LaunchedEffect(remote.nextPage) {
-                                if (remote.nextPage != 0) remote.loadNext()
+                        when {
+                            error != null -> PocketRetry(error) { coroutineScope.launch { remote.loadNext() } }
+                            remote.loading || nextPage == 0 ->
+                                PocketLoading(if (nextPage == 0) "正在加载漫画库" else "正在加载更多作品")
+                            else -> TextButton(onClick = { coroutineScope.launch { remote.loadNext() } }) {
+                                Text("加载更多")
                             }
                         }
                     }
@@ -1359,26 +1407,41 @@ internal fun Cover(book: KomgaSeries, modifier: Modifier) {
             Image(painterResource(cover), null, Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
         } else {
             key(online, offlineScope, book.id) {
-                val bitmap by produceState(online?.images?.cachedCover(book.id)) {
-                    value = try {
-                        when {
-                            online != null -> online.images.cachedCover(book.id) ?: online.images.cover(book.id)
+                var attempt by remember { mutableIntStateOf(0) }
+                var canRetry by remember { mutableStateOf(false) }
+                val bitmap by produceState(online?.images?.cachedCover(book.id), attempt) {
+                    try {
+                        value = when {
+                            online != null -> online.images.cover(book.id) { value = it }
                             offlineScope != null -> PocketImages.cachedDiskCover(context, offlineScope, book.id)
                             else -> null
                         }
                     } catch (cancelled: CancellationException) {
                         throw cancelled
+                    } catch (failure: KomgaException) {
+                        val transient = failure.isTransientCoverFailure()
+                        canRetry = transient && value == null
+                        if (!transient) value = null
                     } catch (_: Exception) {
-                        null
+                        value = null
                     }
                 }
-                Crossfade(bitmap, Modifier.fillMaxSize(), PocketMotion.reveal(), label = "Cover loaded") { loaded ->
-                    if (loaded != null) {
-                        Image(loaded, null, Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
-                    } else {
-                        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                            Icon(Icons.AutoMirrored.Filled.MenuBook, null, Modifier.size(PocketMetrics.lg),
-                                tint = colors.onSurfaceVariant)
+                if (canRetry && bitmap == null) {
+                    IconButton(onClick = {
+                        canRetry = false
+                        attempt++
+                    }) {
+                        Icon(Icons.Default.Refresh, "重新加载封面", Modifier.size(PocketMetrics.lg),
+                            tint = colors.onSurfaceVariant)
+                    }
+                } else {
+                    Crossfade(bitmap, Modifier.fillMaxSize(), PocketMotion.reveal(), label = "Cover loaded") { loaded ->
+                        when {
+                            loaded != null -> Image(loaded, null, Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
+                            else -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                Icon(Icons.AutoMirrored.Filled.MenuBook, null, Modifier.size(PocketMetrics.lg),
+                                    tint = colors.onSurfaceVariant)
+                            }
                         }
                     }
                 }

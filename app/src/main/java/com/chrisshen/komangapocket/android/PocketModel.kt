@@ -87,9 +87,14 @@ internal class PocketCatalogList(
         error = null
         try {
             val page = client.series(query.text, number, sortByTitle = false)
-            series = (series + page.items).distinctBy(KomgaSeries::id)
+            val merged = (series + page.items).distinctBy(KomgaSeries::id)
+            val next = page.nextPage?.takeIf { it > number }
+            if (next != null && merged.size == series.size) {
+                throw KomgaException("漫画库分页未更新，请重试。")
+            }
+            series = merged
             total = page.total
-            nextPage = page.nextPage?.takeIf { it > number }
+            nextPage = next
             recordCatalog?.invoke(series, page.total, nextPage == null)
         } catch (cancelled: CancellationException) {
             throw cancelled

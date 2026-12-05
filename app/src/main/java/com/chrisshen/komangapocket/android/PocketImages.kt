@@ -11,6 +11,9 @@ import java.io.File
 import java.io.IOException
 import java.security.MessageDigest
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
@@ -19,38 +22,133 @@ import kotlinx.coroutines.withContext
 
 internal class PocketImages(context: Context, private val scope: String, private val client: KomgaClient) {
     private val coverRequests = Semaphore(4)
-    private val covers = object : LruCache<String, Bitmap>(24 * 1024 * 1024) {
-        override fun sizeOf(key: String, value: Bitmap): Int = value.allocationByteCount
+    private val visibleCoverRequests = MutableStateFlow(0)
+    private val coverLocks = Array(64) { Mutex() }
+    private val covers = object : LruCache<String, CoverBitmap>(24 * 1024 * 1024) {
+        override fun sizeOf(key: String, value: CoverBitmap): Int = value.bitmap.allocationByteCount
     }
     private val cacheRoot = File(context.cacheDir, "komga-pages")
     private val scopeDirectory = scopedDirectory(context, scope)
     @Volatile private var generation = 0L
 
-    fun cachedCover(id: String): ImageBitmap? = covers.get(id)?.asImageBitmap()
+    fun cachedCover(id: String): ImageBitmap? = covers.get(id)?.image
 
-    suspend fun cover(id: String): ImageBitmap? = coverRequests.withPermit {
-        cachedCover(id)?.let { return@withPermit it }
-        val entry = AtomicFile(File(scopeDirectory, "${key(id)}.cover"))
+    suspend fun awaitVisibleCovers() {
+        visibleCoverRequests.first { it == 0 }
+    }
+
+    suspend fun cover(id: String, onCached: (ImageBitmap) -> Unit = {}): ImageBitmap? {
+        val entry = coverFile(id)
         val requestGeneration = generation
-        val stored = withContext(Dispatchers.IO) {
-            diskLock.withLock {
-                val age = System.currentTimeMillis() - entry.baseFile.lastModified()
-                if (age in 0..coverMaxAgeMillis) readPage(entry, updateAccessTime = false) else null
+        val cached = covers.get(id) ?: readCover(id, entry, requestGeneration)
+        if (requestGeneration != generation) return null
+        if (cached?.isFresh == true) return cached.image
+        cached?.let { onCached(it.image) }
+
+        return coverLock(id).withLock {
+            if (requestGeneration != generation) return@withLock null
+            // Prewarm saves to disk, so check again if it was fetching when this card appeared.
+            val latest = covers.get(id) ?: cached ?: readCover(id, entry, requestGeneration)
+            if (requestGeneration != generation) return@withLock null
+            if (latest?.isFresh == true) return@withLock latest.image
+            if (latest !== cached) latest?.let { onCached(it.image) }
+            val bytes = try {
+                fetchVisibleCover(id)
+            } catch (failure: KomgaException) {
+                if (requestGeneration != generation) return@withLock null
+                if (latest != null && failure.isTransientCoverFailure()) return@withLock latest.image
+                throw failure
             }
+            storeCover(id, entry, bytes, requestGeneration, prewarm = false)
+                ?: latest?.image?.takeIf { requestGeneration == generation }
         }
-        val bytes = stored ?: client.cover(id)
+    }
+
+    suspend fun prewarmCover(id: String) {
+        if (cachedCover(id) != null) return
+        val lock = coverLock(id)
+        if (!lock.tryLock()) return
+        try {
+            val requestGeneration = generation
+            val entry = coverFile(id)
+            val canStore = withContext(Dispatchers.IO) {
+                diskLock.withLock { !entry.baseFile.exists() && coverRoomFor(0) }
+            }
+            if (!canStore || generation != requestGeneration || visibleCoverRequests.value != 0 ||
+                coverRequests.availablePermits < 2 ||
+                !coverRequests.tryAcquire()) return
+            val bytes = try {
+                client.cover(id)
+            } catch (_: KomgaException) {
+                return
+            } finally {
+                coverRequests.release()
+            }
+            storeCover(id, entry, bytes, requestGeneration, prewarm = true)
+        } finally {
+            lock.unlock()
+        }
+    }
+
+    private fun coverFile(id: String) = AtomicFile(File(scopeDirectory, "${key(id)}.cover"))
+
+    private suspend fun fetchVisibleCover(id: String): ByteArray {
+        visibleCoverRequests.update { it + 1 }
+        try {
+            return coverRequests.withPermit { client.cover(id) }
+        } finally {
+            visibleCoverRequests.update { it - 1 }
+        }
+    }
+
+    // Stripes bound the lock count while ensuring visible and prewarm requests for one image serialize.
+    private fun coverLock(id: String) = coverLocks[(id.hashCode() and Int.MAX_VALUE) % coverLocks.size]
+
+    private suspend fun readCover(id: String, entry: AtomicFile, requestGeneration: Long): CoverBitmap? =
         withContext(Dispatchers.IO) {
-            val bitmap = decodeCover(bytes) ?: return@withContext null
+            val stored = diskLock.withLock {
+                val receivedAt = entry.baseFile.lastModified()
+                readPage(entry, updateAccessTime = false)?.let { it to receivedAt }
+            } ?: return@withContext null
+            val bitmap = decodeCover(stored.first) ?: return@withContext null
             diskLock.withLock {
-                if (generation == requestGeneration) {
-                    covers.put(id, bitmap)
-                    if (stored == null && savePage(entry, bytes)) {
-                        trimCache(cacheRoot, ".cover", 64L * 1024 * 1024, 240)
-                    }
-                }
+                if (generation != requestGeneration) return@withLock null
+                covers.get(id)?.takeIf { it.receivedAt >= stored.second }
+                    ?: CoverBitmap(bitmap, stored.second).also { covers.put(id, it) }
             }
-            bitmap.asImageBitmap()
         }
+
+    private suspend fun storeCover(
+        id: String, entry: AtomicFile, bytes: ByteArray, requestGeneration: Long, prewarm: Boolean,
+    ): ImageBitmap? = withContext(Dispatchers.IO) {
+        val bitmap = decodeCover(bytes) ?: return@withContext null
+        diskLock.withLock {
+            if (generation != requestGeneration) return@withLock null
+            if (prewarm) {
+                // A background fill may use free disk space, but never evict a visible cover.
+                if (coverRoomFor(bytes.size + digestBytes)) savePage(entry, bytes)
+                return@withLock null
+            }
+            val stored = CoverBitmap(bitmap, System.currentTimeMillis())
+            covers.put(id, stored)
+            if (savePage(entry, bytes)) trimCache(cacheRoot, ".cover", maximumCoverBytes, maximumCoverFiles)
+            stored.image
+        }
+    }
+
+    private fun coverRoomFor(bytes: Int): Boolean {
+        var count = 0
+        var occupied = bytes.toLong()
+        for (file in cacheRoot.walkTopDown().filter { it.isFile && it.name.endsWith(".cover") }) {
+            occupied += file.length()
+            if (++count >= maximumCoverFiles || occupied > maximumCoverBytes) return false
+        }
+        return true
+    }
+
+    private class CoverBitmap(val bitmap: Bitmap, val receivedAt: Long) {
+        val image = bitmap.asImageBitmap()
+        val isFresh: Boolean get() = System.currentTimeMillis() - receivedAt in 0..coverMaxAgeMillis
     }
 
     suspend fun page(
@@ -147,6 +245,8 @@ internal class PocketImages(context: Context, private val scope: String, private
         private val diskLock = Mutex()
         private const val digestBytes = 32
         private const val coverMaxAgeMillis = 24 * 60 * 60 * 1000L
+        private const val maximumCoverBytes = 64L * 1024 * 1024
+        private const val maximumCoverFiles = 240
         private const val maximumPageBytes = 24 * 1024 * 1024
         private const val maximumCacheBytes = 192L * 1024 * 1024
         private const val maximumCachePages = 400
@@ -212,3 +312,6 @@ internal class PocketImages(context: Context, private val scope: String, private
         }
     }
 }
+
+internal fun KomgaException.isTransientCoverFailure(): Boolean =
+    isTransportFailure || status == 408 || status == 429 || (status ?: 0) in 500..599
