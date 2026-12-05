@@ -17,18 +17,17 @@ import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
-import androidx.compose.material.icons.filled.AccountCircle
 import androidx.compose.material.icons.filled.Bookmark
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Clear
-import androidx.compose.material.icons.filled.Home
-import androidx.compose.material.icons.filled.LibraryBooks
 import androidx.compose.material.icons.filled.MenuBook
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Sort
@@ -41,9 +40,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
@@ -52,6 +51,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 
 class MainActivity : ComponentActivity() {
@@ -60,12 +60,6 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         setContent { PocketTheme { PocketApp() } }
     }
-}
-
-private enum class PocketTab(val label: String, val icon: ImageVector) {
-    Home("首页", Icons.Default.Home),
-    Library("漫画库", Icons.Default.LibraryBooks),
-    Me("我的", Icons.Default.AccountCircle),
 }
 
 private data class SampleBook(val title: String, val author: String, val summary: String, val cover: Int)
@@ -128,30 +122,23 @@ private fun PocketApp() {
     BoxWithConstraints(Modifier.fillMaxSize().background(colors.background)) {
         val wide = maxWidth >= PocketMetrics.expandedWindow
         val sidebar = maxWidth >= PocketMetrics.mediumWindow
+        val keyboardVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
+        val floatingNavigation = !sidebar && selectedBook < 0 && !keyboardVisible
         Scaffold(
             containerColor = colors.background,
             contentWindowInsets = WindowInsets.safeDrawing,
             bottomBar = {
-                if (!sidebar && selectedBook < 0) {
-                    NavigationBar(containerColor = colors.surface, tonalElevation = 0.dp) {
-                        PocketTab.entries.forEach { tab ->
-                            NavigationBarItem(
-                                selected = selectedTab == tab,
-                                onClick = { selectTab(tab) },
-                                icon = { Icon(tab.icon, contentDescription = null) },
-                                label = { Text(tab.label) },
-                                colors = NavigationBarItemDefaults.colors(
-                                    selectedIconColor = colors.primary, selectedTextColor = colors.primary,
-                                    indicatorColor = colors.primaryContainer,
-                                    unselectedIconColor = colors.onSurface, unselectedTextColor = colors.onSurfaceVariant,
-                                ),
-                            )
-                        }
-                    }
-                }
+                if (floatingNavigation) PocketFloatingNavigation(selectedTab, ::selectTab)
             },
         ) { insets ->
-            Row(Modifier.fillMaxSize().padding(insets).consumeWindowInsets(insets)) {
+            val layoutDirection = LocalLayoutDirection.current
+            // Scrollable pages extend under the capsule and clear it at the end of the list.
+            val scrollClearance = if (floatingNavigation) insets.calculateBottomPadding() else 0.dp
+            Row(Modifier.fillMaxSize().padding(
+                start = insets.calculateStartPadding(layoutDirection), top = insets.calculateTopPadding(),
+                end = insets.calculateEndPadding(layoutDirection),
+                bottom = if (floatingNavigation) 0.dp else insets.calculateBottomPadding(),
+            ).consumeWindowInsets(insets)) {
                 if (sidebar) PocketSidebar(selectedTab, wide, ::selectTab)
                 Box(Modifier.weight(1f).fillMaxHeight(), contentAlignment = Alignment.TopCenter) {
                     if (selectedBook >= 0) {
@@ -164,15 +151,16 @@ private fun PocketApp() {
                             when (selectedTab) {
                                 PocketTab.Home -> PocketHome(
                                     page = resumePage,
+                                    scrollClearance = scrollClearance,
                                     onSearch = { searchRequest = true; selectTab(PocketTab.Library) },
                                     onLibrary = { selectTab(PocketTab.Library) },
                                     onDetails = { selectedBook = books.indexOf(it) },
                                     onResume = { openChapter(1) },
                                 )
                                 PocketTab.Library -> PocketLibrary(
-                                    searchRequest, { searchRequest = false }, { selectedBook = books.indexOf(it) },
+                                    searchRequest, scrollClearance, { searchRequest = false }, { selectedBook = books.indexOf(it) },
                                 )
-                                PocketTab.Me -> PocketMe()
+                                PocketTab.Me -> PocketMe(scrollClearance)
                             }
                         }
                     }
@@ -199,7 +187,7 @@ private fun PocketSidebar(selected: PocketTab, expanded: Boolean, onSelect: (Poc
                 PocketTab.entries.forEach { tab ->
                     NavigationDrawerItem(
                         label = { Text(tab.label) }, selected = selected == tab, onClick = { onSelect(tab) },
-                        icon = { Icon(tab.icon, contentDescription = null) },
+                        icon = { Icon(painterResource(tab.icon), contentDescription = null) },
                         colors = NavigationDrawerItemDefaults.colors(
                             selectedContainerColor = colors.primaryContainer,
                             selectedIconColor = colors.primary, selectedTextColor = colors.primary,
@@ -214,7 +202,7 @@ private fun PocketSidebar(selected: PocketTab, expanded: Boolean, onSelect: (Poc
             PocketTab.entries.forEach { tab ->
                 NavigationRailItem(
                     selected = selected == tab, onClick = { onSelect(tab) },
-                    icon = { Icon(tab.icon, contentDescription = null) }, label = { Text(tab.label) },
+                    icon = { Icon(painterResource(tab.icon), contentDescription = null) }, label = { Text(tab.label) },
                 )
             }
         }
@@ -253,6 +241,7 @@ private fun Masthead(onSearch: (() -> Unit)? = null, editorial: Boolean = false)
 @Composable
 private fun PocketHome(
     page: Int,
+    scrollClearance: Dp,
     onSearch: () -> Unit,
     onLibrary: () -> Unit,
     onDetails: (SampleBook) -> Unit,
@@ -261,7 +250,10 @@ private fun PocketHome(
     val featured = books.first()
     LazyColumn(
         Modifier.widthIn(max = PocketMetrics.homeMax).fillMaxSize(),
-        contentPadding = PaddingValues(horizontal = PocketMetrics.gutter, vertical = PocketMetrics.lg),
+        contentPadding = PaddingValues(
+            start = PocketMetrics.gutter, end = PocketMetrics.gutter, top = PocketMetrics.lg,
+            bottom = PocketMetrics.lg + scrollClearance,
+        ),
         verticalArrangement = Arrangement.spacedBy(PocketMetrics.xl),
     ) {
         item { Masthead(onSearch, editorial = true) }
@@ -354,7 +346,7 @@ private fun SectionTitle(title: String, accent: Boolean = false) {
 }
 
 @Composable
-private fun PocketLibrary(focusSearch: Boolean, onFocused: () -> Unit, onDetails: (SampleBook) -> Unit) {
+private fun PocketLibrary(focusSearch: Boolean, scrollClearance: Dp, onFocused: () -> Unit, onDetails: (SampleBook) -> Unit) {
     var query by rememberSaveable { mutableStateOf("") }
     var sortByTitle by rememberSaveable { mutableStateOf(false) }
     var sortMenu by remember { mutableStateOf(false) }
@@ -374,8 +366,11 @@ private fun PocketLibrary(focusSearch: Boolean, onFocused: () -> Unit, onDetails
             else -> 3
         }
         LazyVerticalGrid(
-            columns = GridCells.Fixed(columns), modifier = Modifier.fillMaxSize().imePadding(),
-            contentPadding = PaddingValues(PocketMetrics.gutter),
+            columns = GridCells.Fixed(columns), modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(
+                start = PocketMetrics.gutter, end = PocketMetrics.gutter, top = PocketMetrics.gutter,
+                bottom = PocketMetrics.gutter + scrollClearance,
+            ),
             horizontalArrangement = Arrangement.spacedBy(PocketMetrics.sm),
             verticalArrangement = Arrangement.spacedBy(PocketMetrics.lg),
         ) {
@@ -587,13 +582,15 @@ private fun ChapterRow(name: String, status: String, current: Boolean, onRead: (
 }
 
 @Composable
-private fun PocketMe() {
-    Column(Modifier.widthIn(max = PocketMetrics.homeMax).fillMaxWidth().padding(PocketMetrics.gutter),
+private fun PocketMe(scrollClearance: Dp) {
+    Column(Modifier.widthIn(max = PocketMetrics.homeMax).fillMaxWidth().verticalScroll(rememberScrollState())
+        .padding(start = PocketMetrics.gutter, end = PocketMetrics.gutter, top = PocketMetrics.gutter,
+            bottom = PocketMetrics.gutter + scrollClearance),
         verticalArrangement = Arrangement.spacedBy(PocketMetrics.md)) {
         SectionTitle("服务器")
         Surface(shape = MaterialTheme.shapes.large, color = MaterialTheme.colorScheme.surface) {
             ListItem(headlineContent = { Text("演示漫画库") }, supportingContent = { Text("本地演示内容") },
-                leadingContent = { Icon(Icons.Default.LibraryBooks, null) },
+                leadingContent = { Icon(painterResource(PocketTab.Library.icon), null) },
                 colors = ListItemDefaults.colors(containerColor = MaterialTheme.colorScheme.surface))
         }
         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)

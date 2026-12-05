@@ -72,6 +72,10 @@ internal object PocketMetrics {
     val lg = 24.dp
     val xl = 32.dp
     val touch = 48.dp
+    val floatingNavWidth = 280.dp
+    val floatingNavTabHeight = 54.dp
+    val floatingNavIcon = 28.dp
+    val floatingNavShadow = 5.dp
     val coverShelf = 106.dp
     val homeCover = 132.dp
     val detailCover = 148.dp
