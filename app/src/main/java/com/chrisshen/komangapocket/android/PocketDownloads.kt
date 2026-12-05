@@ -162,10 +162,10 @@ internal class PocketDownloads(context: Context, private val jobs: CoroutineScop
         if (scope != account) throw IOException("当前服务器已切换。")
         update(checked)
         if (checked.outdated) throw IOException("服务器上的章节已更新，请重新下载。")
-        if (!checked.complete) throw IOException("有些页面需要先修复或继续下载。")
+        if (!checked.complete && !item.complete) throw IOException("有些页面需要先修复或继续下载。")
         val onlineClient = client
-        if (onlineClient != null) {
-            val latest = try {
+        val latest = if (onlineClient != null) {
+            try {
                 onlineClient.book(checked.id)
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -175,35 +175,47 @@ internal class PocketDownloads(context: Context, private val jobs: CoroutineScop
             } catch (_: IOException) {
                 null
             }
-            if (scope != account) throw IOException("当前服务器已切换。")
-            if (latest != null && !checked.matches(latest)) {
-                if (latest.revision != null) {
-                    store.markOutdated(account, checked.id, checked.generation)?.let {
-                        if (scope == account) update(it)
-                    }
-                }
-                throw IOException("服务器的章节版本有变化，请先验证或重新下载。")
-            }
+        } else null
+        if (scope != account || client !== onlineClient) throw CancellationException("Download account changed")
+        if (latest != null && !checked.matches(latest)) {
+            if (latest.revision != null) markVersionChanged(account, checked)
+            throw IOException("服务器的章节版本有变化，请先验证或重新下载。")
         }
+        if (!checked.complete && latest == null) throw IOException("有些页面需要先修复或继续下载。")
         return checked
     }
 
-    suspend fun page(account: String, item: PocketDownload, number: Int): ByteArray = try {
-        store.readPage(account, item.id, item.generation, number)
-    } catch (cancelled: CancellationException) {
-        throw cancelled
-    } catch (failure: Exception) {
-        if (scope == account) {
-            val updated = try {
-                store.inspect(account, item.id, item.generation)
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (_: Exception) {
-                null
+    fun downloadForReader(account: String, bookId: String): PocketDownload? {
+        if (scope != account) return null
+        return items.firstOrNull { it.id == bookId }
+    }
+
+    fun reusableDownload(account: String, chapter: KomgaBook): PocketDownload? {
+        if (scope != account) return null
+        return items.firstOrNull { !it.outdated && it.pages.isNotEmpty() && it.matches(chapter) }
+    }
+
+    suspend fun markVersionChanged(account: String, item: PocketDownload) {
+        if (scope != account) return
+        val changed = store.markOutdated(account, item.id, item.generation) ?: return
+        if (scope == account && items.any { it.id == changed.id && it.generation == changed.generation }) update(changed)
+    }
+
+    suspend fun page(account: String, item: PocketDownload, number: Int): ByteArray {
+        if (scope != account) throw CancellationException("Download account changed")
+        return try {
+            val bytes = store.readPage(account, item.id, item.generation, number)
+            if (scope != account) throw CancellationException("Download account changed")
+            bytes
+        } catch (failure: PocketDownloadPageFailure) {
+            val damaged = failure.damaged
+            if (scope == account && damaged != null && items.any {
+                    it.id == damaged.id && it.generation == damaged.generation && it.updated <= damaged.updated
+                }) {
+                update(damaged)
             }
-            updated?.let { if (scope == account) update(it) }
+            throw failure
         }
-        throw failure
     }
 
     private fun command(id: String, preparesDownload: Boolean = false, action: suspend (String, () -> Boolean) -> Unit) {

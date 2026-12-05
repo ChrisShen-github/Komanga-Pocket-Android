@@ -48,6 +48,11 @@ internal class PocketLocalCollection(context: Context, private val jobs: Corouti
     var problem by mutableStateOf<String?>(null)
         private set
 
+    fun historyFor(scope: String): List<PocketHistoryItem> {
+        val snapshot = shelf
+        return if (activeScope == scope) snapshot.history else emptyList()
+    }
+
     suspend fun activate(scope: String?) {
         if (activeScope == scope && loaded) return
         activeScope = scope

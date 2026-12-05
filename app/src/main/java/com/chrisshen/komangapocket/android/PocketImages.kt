@@ -40,14 +40,7 @@ internal class PocketImages(context: Context, private val scope: String, private
         }
         val bytes = stored ?: client.cover(id)
         withContext(Dispatchers.IO) {
-            val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
-            if (options.outWidth < 1 || options.outHeight < 1) return@withContext null
-            val longestSide = maxOf(options.outWidth, options.outHeight)
-            val sample = Integer.highestOneBit((longestSide / 768).coerceAtLeast(1))
-            val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, BitmapFactory.Options().apply {
-                inSampleSize = sample
-            }) ?: return@withContext null
+            val bitmap = decodeCover(bytes) ?: return@withContext null
             diskLock.withLock {
                 if (generation == requestGeneration) {
                     covers.put(id, bitmap)
@@ -60,8 +53,12 @@ internal class PocketImages(context: Context, private val scope: String, private
         }
     }
 
-    suspend fun page(book: KomgaBook, number: Int): ByteArray {
-        val name = pageName(book, number) ?: return client.page(book.id, number)
+    suspend fun page(
+        book: KomgaBook,
+        number: Int,
+        load: suspend () -> ByteArray = { client.page(book.id, number) },
+    ): ByteArray {
+        val name = pageName(book, number) ?: return load()
         val entry = AtomicFile(File(scopeDirectory, name))
         val requestGeneration = generation
         withContext(Dispatchers.IO) {
@@ -73,7 +70,7 @@ internal class PocketImages(context: Context, private val scope: String, private
                 }
             }
         }?.let { return it }
-        val bytes = client.page(book.id, number)
+        val bytes = load()
         if (bytes.size in 1..maximumPageBytes) {
             withContext(Dispatchers.IO) {
                 diskLock.withLock {
@@ -112,26 +109,6 @@ internal class PocketImages(context: Context, private val scope: String, private
             covers.evictAll()
             clearFiles(scopeDirectory)
         }
-    }
-
-    private fun readPage(entry: AtomicFile, updateAccessTime: Boolean = true): ByteArray? {
-        if (!entry.baseFile.exists()) return null
-        val content = try {
-            if (entry.baseFile.length() !in (digestBytes + 1L)..(maximumPageBytes + digestBytes).toLong()) {
-                entry.delete()
-                return null
-            }
-            entry.readFully()
-        } catch (_: IOException) {
-            return null
-        }
-        val bytes = content.copyOfRange(digestBytes, content.size)
-        if (!MessageDigest.isEqual(content.copyOf(digestBytes), digest(bytes))) {
-            entry.delete()
-            return null
-        }
-        if (updateAccessTime) entry.baseFile.setLastModified(System.currentTimeMillis())
-        return bytes
     }
 
     private fun savePage(entry: AtomicFile, bytes: ByteArray): Boolean {
@@ -180,6 +157,42 @@ internal class PocketImages(context: Context, private val scope: String, private
             .joinToString("") { (it.toInt() and 0xff).toString(16).padStart(2, '0') }
 
         private fun scopedDirectory(context: Context, scope: String) = File(context.cacheDir, "komga-pages/account-$scope")
+
+        suspend fun cachedDiskCover(context: Context, scope: String, id: String): ImageBitmap? = withContext(Dispatchers.IO) {
+            val entry = AtomicFile(File(scopedDirectory(context, scope), "${key(id)}.cover"))
+            val bytes = diskLock.withLock { readPage(entry, updateAccessTime = false) } ?: return@withContext null
+            decodeCover(bytes)?.asImageBitmap()
+        }
+
+        private fun decodeCover(bytes: ByteArray): Bitmap? {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+            if (bounds.outWidth < 1 || bounds.outHeight < 1) return null
+            val longestSide = maxOf(bounds.outWidth, bounds.outHeight)
+            return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, BitmapFactory.Options().apply {
+                inSampleSize = Integer.highestOneBit((longestSide / 768).coerceAtLeast(1))
+            })
+        }
+
+        private fun readPage(entry: AtomicFile, updateAccessTime: Boolean = true): ByteArray? {
+            if (!entry.baseFile.exists()) return null
+            val content = try {
+                if (entry.baseFile.length() !in (digestBytes + 1L)..(maximumPageBytes + digestBytes).toLong()) {
+                    entry.delete()
+                    return null
+                }
+                entry.readFully()
+            } catch (_: IOException) {
+                return null
+            }
+            val bytes = content.copyOfRange(digestBytes, content.size)
+            if (!MessageDigest.isEqual(content.copyOf(digestBytes), digest(bytes))) {
+                entry.delete()
+                return null
+            }
+            if (updateAccessTime) entry.baseFile.setLastModified(System.currentTimeMillis())
+            return bytes
+        }
 
         private fun clearFiles(directory: File) {
             if (!directory.isDirectory && !directory.mkdirs()) throw IOException("无法打开本机缓存。")

@@ -161,22 +161,18 @@ private fun DownloadRow(
     val context = LocalContext.current
     val color = MaterialTheme.colorScheme
     var more by remember { mutableStateOf(false) }
-    val count = "${item.pages.size} / ${item.chapter.pageCount} 页"
-    val status = when {
-        item.outdated -> "下载版本已过期 · 已保留旧版"
-        item.complete -> "已下载 · ${Formatter.formatFileSize(context, item.totalBytes)}"
-        failure != null -> "下载失败 · $count · $failure"
-        active && item.damaged -> "正在修复 · $count"
-        active -> "下载中 · $count"
-        item.queuedAt != null -> "排队中 · $count"
-        item.damaged -> "存在损坏页面 · $count"
-        else -> "已暂停 · $count"
+    val status = downloadStatus(item, active, failure != null)
+    val detail = when {
+        item.outdated -> "已保留旧版"
+        item.complete -> Formatter.formatFileSize(context, item.totalBytes)
+        else -> failure
     }
     Surface(shape = MaterialTheme.shapes.large, color = color.surface) {
         Column(Modifier.fillMaxWidth().padding(PocketMetrics.md), verticalArrangement = Arrangement.spacedBy(PocketMetrics.xs)) {
             Text(item.series.title, style = MaterialTheme.typography.titleMedium)
             Text(item.chapter.title, style = MaterialTheme.typography.bodyMedium, color = color.onSurfaceVariant)
-            Text(status, style = MaterialTheme.typography.bodySmall, color = if (failure == null) color.onSurfaceVariant else color.error)
+            Text(listOfNotNull(status, detail).joinToString(" · "), style = MaterialTheme.typography.bodySmall,
+                color = if (failure == null) color.onSurfaceVariant else color.error)
             if (active) LinearProgressIndicator(
                 progress = { item.pages.size.toFloat() / item.chapter.pageCount },
                 modifier = Modifier.fillMaxWidth(),
@@ -204,6 +200,20 @@ private fun DownloadRow(
                 }
             }
         }
+    }
+}
+
+internal fun downloadStatus(item: PocketDownload, active: Boolean, failed: Boolean): String {
+    val count = "${item.pages.size} / ${item.chapter.pageCount} 页"
+    return when {
+        item.outdated -> "下载版本已过期"
+        item.complete -> "已下载"
+        failed -> "下载失败 · $count"
+        active && item.damaged -> "正在修复 · $count"
+        active -> "下载中 · $count"
+        item.queuedAt != null -> "排队中 · $count"
+        item.damaged -> "存在损坏页面 · $count"
+        else -> "已暂停 · $count"
     }
 }
 

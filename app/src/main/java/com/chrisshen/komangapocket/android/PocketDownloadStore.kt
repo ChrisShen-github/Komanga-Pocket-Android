@@ -19,6 +19,12 @@ import org.json.JSONObject
 
 internal data class PocketDownloadPage(val bytes: Int, val digest: String)
 
+internal class PocketDownloadPageFailure(message: String, val damaged: PocketDownload? = null) : IOException(message)
+
+internal fun KomgaBook.matchesPageVersion(other: KomgaBook): Boolean =
+    id == other.id && seriesId == other.seriesId && pageCount == other.pageCount &&
+        revision != null && revision == other.revision && !isEpub && !other.isEpub
+
 internal data class PocketDownload(
     val series: KomgaSeries,
     val chapter: KomgaBook,
@@ -33,8 +39,7 @@ internal data class PocketDownload(
     val complete: Boolean get() = pages.size == chapter.pageCount
     val totalBytes: Long get() = pages.values.sumOf { it.bytes.toLong() }
 
-    fun matches(book: KomgaBook): Boolean = book.id == id && book.seriesId == chapter.seriesId &&
-        book.pageCount == chapter.pageCount && book.revision != null && book.revision == chapter.revision
+    fun matches(book: KomgaBook): Boolean = chapter.matchesPageVersion(book)
 }
 
 internal class PocketDownloadStore(context: Context) {
@@ -119,13 +124,13 @@ internal class PocketDownloadStore(context: Context) {
     suspend fun readPage(scope: String, id: String, generation: String, number: Int): ByteArray = operation {
         val folder = chapterDirectory(scope, id)
         val current = readRecord(folder)?.takeIf { it.generation == generation && !it.outdated }
-            ?: throw IOException("这份下载已更换版本，请重新打开章节。")
-        val expected = current.pages[number] ?: throw IOException("这一页需要重新下载。")
+            ?: throw PocketDownloadPageFailure("这份下载已更换版本，请重新打开章节。")
+        val expected = current.pages[number] ?: throw PocketDownloadPageFailure("这一页需要重新下载。")
         val file = pageFile(folder, current, number)
         checkedBytes(file, expected)?.let { return@operation it }
         quarantine(file)
-        save(folder, current.copy(pages = current.pages - number, damaged = true, updated = now()))
-        throw IOException("这一页已损坏，可在下载列表中修复。")
+        val damaged = save(folder, current.copy(pages = current.pages - number, damaged = true, updated = now()))
+        throw PocketDownloadPageFailure("这一页已损坏，可在下载列表中修复。", damaged)
     }
 
     suspend fun remove(scope: String, id: String, generation: String) = operation {

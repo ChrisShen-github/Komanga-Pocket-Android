@@ -132,6 +132,7 @@ import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.semantics.text
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.Dp
@@ -183,6 +184,7 @@ internal data class PocketReaderActions(
     val switchingChapter: Boolean = false,
     val bookmarks: Set<Int> = emptySet(),
     val toggleBookmark: ((Int) -> Unit)? = null,
+    val syncStatus: String? = null,
 )
 
 private const val ReaderCacheTag = "KomangaReader"
@@ -384,6 +386,7 @@ private fun ReaderContent(
                 ReaderHeader(
                     title = title,
                     chapter = chapter,
+                    syncStatus = actions.syncStatus,
                     onBack = { leaveChapter(onBack) },
                     onSettings = settings?.let { { showSettings = true } },
                     bookmarked = displayed != null && displayed in actions.bookmarks,
@@ -404,6 +407,7 @@ private fun ReaderContent(
                 ReaderFooter(
                     page = position?.page ?: logicalPage,
                     pageCount = pageCount,
+                    displayedRange = position?.displayedRange,
                     rightToLeft = preferences.rightToLeft,
                     progressRightToLeft = preferences.progressRightToLeft,
                     previous = position?.previous,
@@ -444,6 +448,7 @@ private data class ReaderPosition(
     val next: Int?,
     val lastPageVisible: Boolean,
     val jumpSequence: Int?,
+    val displayedRange: IntRange? = null,
 )
 
 @Composable
@@ -504,8 +509,9 @@ private fun HorizontalReader(
     val lastPageVisible = pages.lastOrNull() == pageCount - 1 && ready
     val next = if (spread) layout.pagesAt(slot + 1).firstOrNull() else (slot + 1).takeIf { it < pageCount }
     val previous = if (spread) layout.pagesAt(slot - 1).firstOrNull() else (slot - 1).takeIf { it >= 0 }
+    val displayedRange = if (settled && ready && pages.size == 2) pages.first()..pages.last() else null
     val position = ReaderPosition(preferences.mode, selected, settled, selected.takeIf { settled && ready },
-        previous, next, settled && ready && lastPageVisible, appliedJump?.sequence)
+        previous, next, settled && ready && lastPageVisible, appliedJump?.sequence, displayedRange)
     val publish by rememberUpdatedState(onPosition)
     LaunchedEffect(position) { publish(position) }
 
@@ -678,7 +684,21 @@ private fun ReaderPrefetch(cache: ReaderPageCache, anchor: Int, active: List<Int
     }
 }
 
-private data class ReaderPageLoad(val image: Bitmap?, val failed: Boolean, val retry: () -> Unit)
+private data class ReaderPageLoad(val image: Bitmap?, val failure: String?, val retry: () -> Unit)
+
+private const val ReaderPageUnavailable = "这一页加载失败"
+
+private fun Exception.readerPageFailure(): String = when (this) {
+    is PocketDownloadPageFailure -> message ?: ReaderPageUnavailable
+    is KomgaException -> when (status) {
+        401 -> "登录可能已失效，请重新连接服务器"
+        403 -> "当前账号没有查看这一页的权限"
+        404 -> "服务器找不到这一页，请重新打开章节"
+        409 -> "服务器上的章节已更新，请重新打开章节"
+        else -> if (isTransportFailure) "连接不到服务器，请检查网络后重试" else ReaderPageUnavailable
+    }
+    else -> ReaderPageUnavailable
+}
 
 @Composable
 private fun readerPage(
@@ -689,11 +709,11 @@ private fun readerPage(
 ): ReaderPageLoad {
     var retry by remember(cache, page) { mutableIntStateOf(0) }
     var preparedRetry by remember(cache, page) { mutableIntStateOf(0) }
-    var failed by remember(cache, page) { mutableStateOf(false) }
+    var failure by remember(cache, page) { mutableStateOf<String?>(null) }
     val image = cache.cached(page)
     val prepareRetry by rememberUpdatedState(beforeRetry)
     LaunchedEffect(cache, page, focused, retry, image != null) {
-        if (!focused || image != null || failed) return@LaunchedEffect
+        if (!focused || image != null || failure != null) return@LaunchedEffect
         if (retry != preparedRetry) {
             try {
                 prepareRetry()
@@ -705,11 +725,11 @@ private fun readerPage(
             cache.allowRetry(page)
             preparedRetry = retry
         }
-        failed = cache.load(page, speculative = false) == null
+        failure = cache.load(page, speculative = false)
     }
 
-    return ReaderPageLoad(image, failed) {
-        failed = false
+    return ReaderPageLoad(image, failure) {
+        failure = null
         retry++
     }
 }
@@ -759,9 +779,9 @@ private fun readerBrightness(brightness: Float): ColorFilter? = if (brightness <
 @Composable
 private fun ReaderPageStatus(load: ReaderPageLoad) {
     val ink = LocalContentColor.current
-    if (load.failed) {
+    if (load.failure != null) {
         Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.padding(ReaderStyle.smallPadding)) {
-            Text("这一页加载失败", color = ink)
+            Text(load.failure, color = ink, textAlign = TextAlign.Center)
             TextButton(onClick = load.retry) { Text("重试本页", color = ink) }
         }
     } else CircularProgressIndicator(color = ink)
@@ -907,6 +927,7 @@ private fun ReaderArtworkViewport(
 private fun ReaderHeader(
     title: String,
     chapter: String,
+    syncStatus: String?,
     onBack: () -> Unit,
     onSettings: (() -> Unit)?,
     bookmarked: Boolean,
@@ -941,6 +962,9 @@ private fun ReaderHeader(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
+                    if (syncStatus != null) {
+                        Text(syncStatus, style = MaterialTheme.typography.bodySmall, color = palette.secondaryInk)
+                    }
                 }
                 if (onToggleBookmark != null) {
                     ReaderToolbarButton(onClick = onToggleBookmark, interactive = interactive) {
@@ -979,6 +1003,7 @@ private fun ReaderToolbarButton(onClick: () -> Unit, interactive: Boolean, conte
 private fun ReaderFooter(
     page: Int,
     pageCount: Int,
+    displayedRange: IntRange?,
     rightToLeft: Boolean,
     progressRightToLeft: Boolean,
     previous: Int?,
@@ -1032,7 +1057,7 @@ private fun ReaderFooter(
                         )
                         Column(Modifier.weight(1f).padding(horizontal = ReaderStyle.compactPadding),
                             horizontalAlignment = Alignment.CenterHorizontally) {
-                            ReaderPageCounter(shownPage + 1, pageCount, previewPage != null)
+                            ReaderPageCounter(shownPage + 1, pageCount, previewPage != null, displayedRange)
                             if (pageCount > 1) CompositionLocalProvider(
                                 LocalLayoutDirection provides if (progressRightToLeft) LayoutDirection.Rtl else LayoutDirection.Ltr,
                             ) {
@@ -1132,36 +1157,43 @@ private fun ReaderChapterAction(
 }
 
 @Composable
-private fun ReaderPageCounter(number: Int, pageCount: Int, previewing: Boolean) {
+private fun ReaderPageCounter(number: Int, pageCount: Int, previewing: Boolean, displayedRange: IntRange?) {
+    val pageNumbers = if (!previewing && displayedRange != null) {
+        (displayedRange.first + 1)..(displayedRange.last + 1)
+    } else number..number
     val style = MaterialTheme.typography.titleMedium.copy(
         fontWeight = FontWeight.SemiBold,
         fontFeatureSettings = "tnum",
     )
     Row(
-        modifier = Modifier.clearAndSetSemantics { text = AnnotatedString(if (previewing) "跳到第 $number 页" else "$number / $pageCount") },
+        modifier = Modifier.clearAndSetSemantics {
+            text = AnnotatedString(if (previewing) "跳到第 $number 页" else "${pageNumbers.readerPageLabel()} / $pageCount")
+        },
         verticalAlignment = Alignment.CenterVertically,
     ) {
         if (previewing) {
             Text("跳到第 $number 页", style = style)
         } else {
             AnimatedContent(
-                targetState = number,
+                targetState = pageNumbers,
                 modifier = Modifier.clipToBounds(),
                 label = "Reader page number",
                 transitionSpec = {
-                    val direction = if (targetState > initialState) 1 else -1
+                    val direction = if (targetState.first >= initialState.first) 1 else -1
                     ((fadeIn(PocketMotion.selection()) +
                         slideInVertically(PocketMotion.selection()) { direction * it / 3 }) togetherWith
                         (fadeOut(PocketMotion.selection()) +
                             slideOutVertically(PocketMotion.selection()) { -direction * it / 3 })).using(null)
                 },
-            ) { pageNumber ->
-                Text(pageNumber.toString(), style = style)
+            ) { range ->
+                Text(range.readerPageLabel(), style = style)
             }
             Text(" / $pageCount", style = style)
         }
     }
 }
+
+private fun IntRange.readerPageLabel() = if (first == last) first.toString() else "$first–$last"
 
 @Composable
 private fun ReaderPageAction(
@@ -1246,13 +1278,14 @@ private class ReaderPageCache(
 ) {
     private class Request(val speculative: Boolean) {
         var loading = false
+        var failure: String? = null
         lateinit var result: Deferred<Bitmap?>
     }
 
     private val visibleSlots = Semaphore(2)
     private val speculativeSlot = Semaphore(1)
     private val requests = mutableMapOf<Int, Request>()
-    private val failedVisiblePages = mutableSetOf<Int>()
+    private val failedVisiblePages = mutableMapOf<Int, String>()
     private val dimensions = mutableStateMapOf<Int, IntSize>()
     private val images = object : LruCache<Int, Bitmap>(48 * 1024 * 1024) {
         override fun sizeOf(key: Int, value: Bitmap) = value.allocationByteCount
@@ -1269,12 +1302,13 @@ private class ReaderPageCache(
 
     fun pageDimensions(page: Int): IntSize? = dimensions[page]
 
-    suspend fun load(page: Int, speculative: Boolean): Bitmap? {
+    // Loaded bitmaps live in the image cache; the caller only needs a visible failure message.
+    suspend fun load(page: Int, speculative: Boolean): String? {
         peek(page)?.let {
             trace(page, "memory-hit")
-            return it
+            return null
         }
-        if (page in failedVisiblePages) return null
+        failedVisiblePages[page]?.let { return it }
         val existing = requests[page]
         // Promote a queued prefetch when this page becomes visible. Keep an active fetch shared.
         if (!speculative && existing?.speculative == true && !existing.loading) {
@@ -1286,13 +1320,15 @@ private class ReaderPageCache(
             request.result.await()
         } catch (cancelled: CancellationException) {
             coroutineContext.ensureActive()
-            return null
+            return ReaderPageUnavailable
         }
-        if (image == null && !speculative) {
-            failedVisiblePages.add(page)
+        if (image != null) return null
+        val failure = request.failure ?: ReaderPageUnavailable
+        if (!speculative) {
+            failedVisiblePages[page] = failure
             separatedPages = separatedPages + page
         }
-        return image
+        return failure
     }
 
     fun allowRetry(page: Int) { failedVisiblePages.remove(page) }
@@ -1312,18 +1348,23 @@ private class ReaderPageCache(
                 val slot = if (speculative) speculativeSlot else visibleSlots
                 slot.withPermit {
                     request.loading = true
-                    decode(page)?.also { image ->
-                        ensureActive()
-                        images.put(page, image)
-                        dimensions[page] = IntSize(image.width, image.height)
-                        if (image.width > image.height) separatedPages = separatedPages + page
-                        revision++
-                        trace(page, "decoded")
+                    decode(page).also { image ->
+                        if (image == null) {
+                            request.failure = "无法解码本页图片"
+                        } else {
+                            ensureActive()
+                            images.put(page, image)
+                            dimensions[page] = IntSize(image.width, image.height)
+                            if (image.width > image.height) separatedPages = separatedPages + page
+                            revision++
+                            trace(page, "decoded")
+                        }
                     }
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
-            } catch (_: Exception) {
+            } catch (failure: Exception) {
+                request.failure = failure.readerPageFailure()
                 null
             } finally {
                 if (requests[page] === request) requests.remove(page)

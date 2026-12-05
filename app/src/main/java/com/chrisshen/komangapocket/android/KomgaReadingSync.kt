@@ -50,6 +50,9 @@ internal class KomgaReadingSync(context: Context, scope: String, private val cli
         return if (saved == null) book.progress else saved.position
     }
 
+    fun isPending(book: KomgaBook): Boolean = mutexes.epoch.get() == epoch &&
+        entry(book.id)?.let { it.matchesVersion(book) && it.canWrite } == true
+
     suspend fun prepare(book: KomgaBook): KomgaProgress? = network.withLock {
         val result = attempt { client.progress(book.id) }
         readingOperation {
