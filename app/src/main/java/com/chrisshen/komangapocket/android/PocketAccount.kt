@@ -1,6 +1,7 @@
 package com.chrisshen.komangapocket.android
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -9,9 +10,11 @@ import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.rememberScrollState
@@ -23,7 +26,9 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Bookmark
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.LightMode
 import androidx.compose.material.icons.filled.MoreHoriz
 import androidx.compose.material.icons.filled.UnfoldMore
 import androidx.compose.material3.AlertDialog
@@ -35,12 +40,14 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.ModalBottomSheetProperties
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -49,21 +56,26 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
+import kotlin.math.roundToInt
 
 internal enum class PocketAccountPage(val title: String) {
     Servers("服务器"),
     History("阅读历史"),
     Statistics("本机阅读统计"),
     Downloads("下载"),
+    Cache("缓存"),
     Appearance("外观"),
     Reader("阅读偏好"),
     About("关于"),
@@ -127,6 +139,8 @@ internal fun PocketAccount(
                     AccountLink("下载") { onPage(PocketAccountPage.Downloads) }
                     AccountDivider()
                     AccountRow("我的收藏", accent = true, onClick = onFavorites)
+                    AccountDivider()
+                    AccountLink("缓存") { onPage(PocketAccountPage.Cache) }
                 }
                 if (model.syncConflict != null) {
                     if (saved != null) AccountDivider()
@@ -168,9 +182,10 @@ internal fun PocketAccountDestination(
                 PocketAccountPage.Servers -> ServerSettings(model, onConnect)
                 PocketAccountPage.Statistics -> PocketReadingStatistics(model.localCollection.shelf)
                 PocketAccountPage.History, PocketAccountPage.Downloads -> Unit
+                PocketAccountPage.Cache -> PocketCacheSettings(model)
                 PocketAccountPage.Appearance -> AccountGroup {
                     AccountPicker("主题", model.settings.appearance, PocketAppearance.entries,
-                        PocketAppearance::label, model.settings::updateAppearance)
+                        PocketAppearance::label, onSelect = model.settings::updateAppearance)
                 }
                 PocketAccountPage.Reader -> ReaderPreferenceRows(model.settings)
                 PocketAccountPage.About -> AboutSettings()
@@ -300,7 +315,12 @@ private fun ServerSettings(model: PocketModel, onConnect: (String?) -> Unit) {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-internal fun PocketReaderSettingsSheet(settings: PocketSettings, onDismiss: () -> Unit) {
+internal fun PocketReaderSettingsSheet(
+    settings: PocketSettings,
+    bookmarks: Set<Int> = emptySet(),
+    onBookmark: (Int) -> Unit = {},
+    onDismiss: () -> Unit,
+) {
     val paperBackground = MaterialTheme.colorScheme.background
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -309,7 +329,7 @@ internal fun PocketReaderSettingsSheet(settings: PocketSettings, onDismiss: () -
         sheetMaxWidth = PocketMetrics.accountMax,
         shape = RoundedCornerShape(topStart = PocketMetrics.xl, topEnd = PocketMetrics.xl),
         properties = ModalBottomSheetProperties(
-            isAppearanceLightStatusBars = false,
+            isAppearanceLightStatusBars = settings.reader.background == PocketReaderBackground.Light,
             isAppearanceLightNavigationBars = paperBackground.luminance() > 0.5f,
         ),
     ) {
@@ -325,10 +345,56 @@ internal fun PocketReaderSettingsSheet(settings: PocketSettings, onDismiss: () -
                         settings.updateReader(reader.copy(rightToLeft = it))
                     }
                     AccountDivider()
-                    AccountRow("进度条", "从左向右递增")
+                    AccountPicker("进度条", reader.progressRightToLeft, listOf(false, true),
+                        { if (it) "从右向左递增" else "从左向右递增" }) {
+                        settings.updateReader(reader.copy(progressRightToLeft = it))
+                    }
                 }
                 AccountGroup("图片适配", paper) { ReaderFitPicker(settings) }
-                AccountGroup("预载", paper) { ReadAheadPicker(settings) }
+                Column(verticalArrangement = Arrangement.spacedBy(PocketMetrics.sm)) {
+                    AccountGroup("手势", paper) {
+                        ReaderGestureRows(settings)
+                        AccountDivider()
+                        AccountRow(
+                            "双指缩放",
+                            onClick = { settings.updateReader(reader.copy(allowsZoom = !reader.allowsZoom)) },
+                            checked = reader.allowsZoom,
+                            trailing = { Switch(checked = reader.allowsZoom, onCheckedChange = null) },
+                        )
+                    }
+                    Text(
+                        "滑动翻页和边缘点按用于单页、双页。点按画面中央可显示或隐藏工具栏。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = PocketMetrics.md),
+                    )
+                }
+                AccountGroup("显示", paper) {
+                    AccountPicker("页面背景", reader.background, PocketReaderBackground.entries,
+                        PocketReaderBackground::label) {
+                        settings.updateReader(reader.copy(background = it))
+                    }
+                    AccountDivider()
+                    ReaderBrightnessSetting(settings)
+                }
+                AccountGroup("预加载", paper) { ReadAheadPicker(settings, label = "提前加载页数") }
+                if (bookmarks.isNotEmpty()) {
+                    AccountGroup("本章书签", paper) {
+                        bookmarks.sorted().forEachIndexed { index, page ->
+                            if (index > 0) AccountDivider()
+                            Row(
+                                Modifier.fillMaxWidth().clickable(role = Role.Button) { onBookmark(page) }
+                                    .heightIn(min = PocketMetrics.accountRow).padding(horizontal = PocketMetrics.md),
+                                horizontalArrangement = Arrangement.spacedBy(PocketMetrics.sm),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Icon(Icons.Filled.Bookmark, null, Modifier.size(PocketMetrics.md),
+                                    tint = MaterialTheme.colorScheme.primary)
+                                Text("第 ${page + 1} 页", style = MaterialTheme.typography.bodyLarge)
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -348,6 +414,8 @@ private fun ReaderPreferenceRows(settings: PocketSettings) {
             checked = reader.rightToLeft,
             trailing = { Switch(checked = reader.rightToLeft, onCheckedChange = null) },
         )
+        AccountDivider()
+        ReaderGestureRows(settings)
         AccountDivider()
         ReadAheadPicker(settings)
     }
@@ -370,11 +438,114 @@ private fun ReaderFitPicker(settings: PocketSettings) {
 }
 
 @Composable
-private fun ReadAheadPicker(settings: PocketSettings) {
+private fun ReadAheadPicker(settings: PocketSettings, label: String = "提前加载") {
     val reader = settings.reader
-    AccountPicker("提前加载", reader.readAhead, PocketSettings.ReadAheadPages, {
+    AccountPicker(label, reader.readAhead, PocketSettings.ReadAheadPages, {
         if (it == 0) "关闭" else "$it 页"
     }) { settings.updateReader(reader.copy(readAhead = it)) }
+}
+
+@Composable
+private fun ReaderGestureRows(settings: PocketSettings) {
+    val reader = settings.reader
+    AccountPicker("翻页手势", reader.turnGesture, PocketReaderTurnGesture.entries, PocketReaderTurnGesture::label) {
+        settings.updateReader(reader.copy(turnGesture = it))
+    }
+    when (reader.turnGesture) {
+        PocketReaderTurnGesture.Swipe -> {
+            AccountDivider()
+            AccountPicker(
+                "滑动前进方向", reader.swipeDirection, PocketReaderTurnDirection.entries,
+                text = {
+                    when (it) {
+                        PocketReaderTurnDirection.Following -> if (reader.rightToLeft) "随阅读方向（右滑到下一页）"
+                            else "随阅读方向（左滑到下一页）"
+                        PocketReaderTurnDirection.Left -> "左滑到下一页"
+                        PocketReaderTurnDirection.Right -> "右滑到下一页"
+                    }
+                },
+                stackedValue = true,
+            ) { settings.updateReader(reader.copy(swipeDirection = it)) }
+        }
+        PocketReaderTurnGesture.Tap -> {
+            AccountDivider()
+            AccountPicker(
+                "点按前进区域", reader.tapDirection, PocketReaderTurnDirection.entries,
+                text = {
+                    when (it) {
+                        PocketReaderTurnDirection.Following -> if (reader.rightToLeft) "随阅读方向（点左侧到下一页）"
+                            else "随阅读方向（点右侧到下一页）"
+                        PocketReaderTurnDirection.Left -> "点左侧到下一页"
+                        PocketReaderTurnDirection.Right -> "点右侧到下一页"
+                    }
+                },
+                stackedValue = true,
+            ) { settings.updateReader(reader.copy(tapDirection = it)) }
+            AccountDivider()
+            AccountPicker("边缘点按宽度", reader.tapWidth, PocketSettings.EdgeTapWidths, { "每侧 $it%" }) {
+                settings.updateReader(reader.copy(tapWidth = it))
+            }
+        }
+        PocketReaderTurnGesture.Off -> Unit
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun ReaderBrightnessSetting(settings: PocketSettings) {
+    val colors = MaterialTheme.colorScheme
+    val brightness = settings.reader.brightness
+    val range = PocketSettings.BrightnessRange
+    val percent = "${(brightness * 100).roundToInt()}%"
+    val fraction = (brightness - range.start) / (range.endInclusive - range.start)
+    DisposableEffect(settings) {
+        onDispose { settings.saveReaderBrightness() }
+    }
+    Column(Modifier.fillMaxWidth().padding(horizontal = PocketMetrics.md, vertical = PocketMetrics.sm)) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(PocketMetrics.sm)) {
+            Text("页图亮度", style = MaterialTheme.typography.bodyLarge, modifier = Modifier.weight(1f))
+            Text(percent, style = MaterialTheme.typography.bodyMedium.copy(fontFeatureSettings = "tnum"),
+                color = colors.onSurfaceVariant)
+        }
+        Row(verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(PocketMetrics.xs)) {
+            Icon(Icons.Filled.LightMode, null, Modifier.size(PocketMetrics.md), tint = colors.onSurfaceVariant)
+            Slider(
+                value = brightness,
+                onValueChange = settings::previewReaderBrightness,
+                onValueChangeFinished = settings::saveReaderBrightness,
+                valueRange = range,
+                modifier = Modifier.weight(1f).semantics {
+                    contentDescription = "页图亮度"
+                    stateDescription = percent
+                },
+                thumb = {
+                    Box(
+                        Modifier.width(PocketMetrics.xl).height(PocketMetrics.lg)
+                            .shadow(PocketMetrics.xxs, CircleShape)
+                            .background(colors.settingsPaper, CircleShape)
+                            .border(PocketMetrics.hairline, colors.outlineVariant, CircleShape),
+                    )
+                },
+                track = {
+                    Box(Modifier.fillMaxWidth().height(PocketMetrics.xxs)
+                        .background(colors.outlineVariant, CircleShape)) {
+                        Box(Modifier.fillMaxWidth(fraction).fillMaxHeight().background(colors.primary, CircleShape))
+                    }
+                },
+            )
+            Icon(Icons.Filled.LightMode, null, Modifier.size(PocketMetrics.lg), tint = colors.onSurfaceVariant)
+        }
+        if (brightness < range.endInclusive) {
+            TextButton(
+                onClick = {
+                    settings.previewReaderBrightness(range.endInclusive)
+                    settings.saveReaderBrightness()
+                },
+                modifier = Modifier.align(Alignment.End),
+            ) { Text("重置亮度") }
+        }
+    }
 }
 
 @Composable
@@ -435,12 +606,39 @@ internal fun AccountLink(label: String, onClick: () -> Unit) {
 }
 
 @Composable
-private fun <T> AccountPicker(label: String, choice: T, options: List<T>, text: (T) -> String, onSelect: (T) -> Unit) {
+private fun <T> AccountPicker(
+    label: String,
+    choice: T,
+    options: List<T>,
+    text: (T) -> String,
+    stackedValue: Boolean = false,
+    onSelect: (T) -> Unit,
+) {
     var open by remember { mutableStateOf(false) }
+    val colors = MaterialTheme.colorScheme
+    val chevrons: @Composable () -> Unit = {
+        Icon(Icons.Filled.UnfoldMore, null, tint = colors.primary, modifier = Modifier.size(PocketMetrics.md))
+    }
     Box {
-        AccountRow(label, text(choice), valueAccent = true, onClick = { open = true }) {
-            Icon(Icons.Filled.UnfoldMore, null, tint = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.size(PocketMetrics.md))
+        if (stackedValue) {
+            Column(
+                Modifier.fillMaxWidth().clickable(role = Role.Button) { open = true }
+                    .padding(horizontal = PocketMetrics.md, vertical = PocketMetrics.sm),
+                verticalArrangement = Arrangement.spacedBy(PocketMetrics.xs),
+            ) {
+                Text(label, style = MaterialTheme.typography.bodyLarge, color = colors.onSurface)
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(PocketMetrics.xs),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(text(choice), style = MaterialTheme.typography.bodyLarge, color = colors.primary,
+                        modifier = Modifier.weight(1f, fill = false))
+                    chevrons()
+                }
+            }
+        } else {
+            AccountRow(label, text(choice), valueAccent = true, onClick = { open = true }, trailing = chevrons)
         }
         PocketOptionMenu(label, open, onDismissRequest = { open = false }, choice = choice,
             options = options, text = text) { option ->

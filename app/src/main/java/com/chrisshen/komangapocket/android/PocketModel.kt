@@ -29,7 +29,12 @@ internal sealed interface PocketLoad<out T> {
 
 internal data class PocketResume(val series: KomgaSeries, val chapter: KomgaBook)
 
-internal data class PocketHomeData(val recent: List<KomgaSeries>, val resume: PocketResume?)
+internal data class PocketHomeData(
+    val recent: List<KomgaSeries>,
+    val resume: List<PocketResume>,
+    val updated: List<KomgaSeries> = emptyList(),
+    val collections: List<KomgaCollection> = emptyList(),
+)
 
 internal data class PocketDetailData(val series: KomgaSeries, val chapters: PocketLoad<List<KomgaBook>>)
 
@@ -39,8 +44,16 @@ internal class PocketReading(
     val chapter: KomgaBook,
     val startPage: Int,
     val download: PocketDownload? = null,
+    chapters: List<KomgaBook> = emptyList(),
 ) {
     var completedHere by mutableStateOf(false)
+    var chapters by mutableStateOf(chapters)
+
+    fun adjacentChapter(offset: Int): KomgaBook? {
+        val readable = chapters.filter { it.pageCount > 0 && !it.isEpub }
+        val current = readable.indexOfFirst { it.id == chapter.id }
+        return if (current >= 0) readable.getOrNull(current + offset) else null
+    }
 }
 
 internal class PocketCatalogList(private val client: KomgaClient, private val query: CatalogQuery) {
@@ -79,17 +92,23 @@ internal class PocketOnline(val client: KomgaClient, val connection: KomgaConnec
     val scope = KomgaReadingSync.scope(client.address, connection.identity.id)
     val images = PocketImages(context, scope, client)
     val sync = KomgaReadingSync(context, scope, client)
-    val catalogIndex = PocketCatalogIndex(client)
+    var catalogIndex by mutableStateOf(PocketCatalogIndex(client))
+        private set
     var readingRevision by mutableIntStateOf(0)
     private val catalogViews = LruCache<CatalogQuery, PocketCatalogList>(6)
 
     fun catalog(query: CatalogQuery): PocketCatalogList = catalogViews.get(query)
         ?: PocketCatalogList(client, query).also { catalogViews.put(query, it) }
+
+    fun clearCatalogCache() {
+        catalogViews.evictAll()
+        catalogIndex = PocketCatalogIndex(client)
+    }
 }
 
 internal class PocketModel(private val app: Application) : AndroidViewModel(app) {
     val settings = PocketSettings(app)
-    val downloads = PocketDownloads(app, viewModelScope)
+    val downloads = (app as PocketApplication).downloads
     val localCollection = PocketLocalCollection(app, viewModelScope)
     private val serverStore = KomgaStore(app)
     private val connectivity = app.getSystemService(ConnectivityManager::class.java)
@@ -279,6 +298,7 @@ internal class PocketModel(private val app: Application) : AndroidViewModel(app)
         for (purge in listOf<suspend () -> Unit>(
             { downloads.forget(serverScope) }, { localCollection.forget(serverScope) },
             { KomgaReadingSync.discard(app, serverScope) },
+            { PocketImages.clear(app, serverScope) },
         )) {
             try {
                 purge()
@@ -290,6 +310,21 @@ internal class PocketModel(private val app: Application) : AndroidViewModel(app)
         }
     }
 
+    suspend fun cacheSize(scope: String): Long = PocketImages.size(app, scope)
+
+    suspend fun clearCache(scope: String) {
+        val session = online?.takeIf { it.scope == scope }
+        if (scope != activeAccountScope()) return
+        if (session != null) session.images.clearCache() else PocketImages.clear(app, scope)
+        if (online === session && session != null) {
+            session.clearCatalogCache()
+            homeJob?.cancel()
+            homeJob = null
+            home = PocketLoad.Loading
+            reloadHome()
+        }
+    }
+
     fun reloadHome() {
         val session = online ?: return
         if (homeJob?.isActive == true) return
@@ -297,9 +332,18 @@ internal class PocketModel(private val app: Application) : AndroidViewModel(app)
         homeJob = viewModelScope.launch {
             val result = try {
                 coroutineScope {
-                    val books = async { session.client.series("", 0, false).items.take(12) }
+                    val books = async {
+                        optionalHomeFeed { session.client.recentSeries(updated = false) }
+                            ?: session.client.series("", 0, false).items.take(12)
+                    }
                     val resume = async { serverResume(session) }
-                    PocketLoad.Ready(PocketHomeData(books.await(), resume.await()))
+                    val updated = async { optionalHomeFeed { session.client.recentSeries(updated = true) }.orEmpty() }
+                    val collections = async { optionalHomeFeed { session.client.collections() }.orEmpty() }
+                    val previous = (home as? PocketLoad.Ready)?.value
+                    val initial = PocketHomeData(books.await(), resume.await(), previous?.updated.orEmpty(),
+                        previous?.collections.orEmpty())
+                    if (online === session) home = PocketLoad.Ready(initial)
+                    PocketLoad.Ready(initial.copy(updated = updated.await(), collections = collections.await()))
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -310,9 +354,18 @@ internal class PocketModel(private val app: Application) : AndroidViewModel(app)
         }
     }
 
-    private suspend fun serverResume(session: PocketOnline): PocketResume? = try {
-        val chapter = session.client.recentlyRead().firstOrNull { it.pageCount > 0 && !it.isEpub }
-        chapter?.let { PocketResume(session.client.series(it.seriesId), it) }
+    private suspend fun serverResume(session: PocketOnline): List<PocketResume> = coroutineScope {
+        val chapters = optionalHomeFeed { session.client.recentlyRead() }.orEmpty()
+            .filter { it.pageCount > 0 && !it.isEpub }.distinctBy(KomgaBook::seriesId).take(6)
+        chapters.map { chapter ->
+            async {
+                optionalHomeFeed { PocketResume(session.client.series(chapter.seriesId), chapter) }
+            }
+        }.mapNotNull { it.await() }
+    }
+
+    private suspend fun <T> optionalHomeFeed(load: suspend () -> T): T? = try {
+        load()
     } catch (cancelled: CancellationException) {
         throw cancelled
     } catch (_: Exception) {
@@ -360,7 +413,7 @@ internal class PocketModel(private val app: Application) : AndroidViewModel(app)
         else problem = "连接服务器后可打开这部收藏作品。"
     }
 
-    fun openDownloaded(item: PocketDownload) {
+    fun openDownloaded(item: PocketDownload, chapters: List<KomgaBook> = knownReaderChapters(item.series.id)) {
         val saved = savedServer ?: return
         val account = activeAccountScope() ?: return
         if (openingReader) return
@@ -375,8 +428,8 @@ internal class PocketModel(private val app: Application) : AndroidViewModel(app)
                 )
                 val position = session.sync.localResume(selection.chapter)
                 val page = if (position?.completed == true) 0 else (position?.page ?: 1) - 1
-                reading = PocketReading(session, selection.series, selection.chapter,
-                    page.coerceIn(0, selection.chapter.pageCount - 1), selection)
+                showReader(PocketReading(session, selection.series, selection.chapter,
+                    page.coerceIn(0, selection.chapter.pageCount - 1), selection, chapters))
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
@@ -389,7 +442,12 @@ internal class PocketModel(private val app: Application) : AndroidViewModel(app)
         }
     }
 
-    fun openReader(series: KomgaSeries, chapter: KomgaBook, refreshChapter: Boolean = false) {
+    fun openReader(
+        series: KomgaSeries,
+        chapter: KomgaBook,
+        refreshChapter: Boolean = false,
+        chapters: List<KomgaBook> = knownReaderChapters(series.id),
+    ) {
         val session = online ?: return
         if (openingReader || chapter.pageCount < 1 || chapter.isEpub) return
         val generation = ++openingGeneration
@@ -401,7 +459,8 @@ internal class PocketModel(private val app: Application) : AndroidViewModel(app)
                 val progress = session.sync.prepare(selected)
                 val position = if (progress?.completed == true) 0 else (progress?.page ?: 1) - 1
                 if (online === session && generation == openingGeneration) {
-                    reading = PocketReading(session, series, selected, position.coerceIn(0, selected.pageCount - 1))
+                    showReader(PocketReading(session, series, selected, position.coerceIn(0, selected.pageCount - 1),
+                        chapters = chapters))
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -413,6 +472,42 @@ internal class PocketModel(private val app: Application) : AndroidViewModel(app)
         }
     }
 
+    private fun knownReaderChapters(seriesId: String): List<KomgaBook> {
+        val current = reading?.takeIf { it.series.id == seriesId }?.chapters.orEmpty()
+        if (current.isNotEmpty()) return current
+        val opened = detail?.takeIf { it.series.id == seriesId }?.chapters
+        return (opened as? PocketLoad.Ready)?.value.orEmpty()
+    }
+
+    suspend fun loadReaderChapters(request: PocketReading) {
+        if (request.chapters.isNotEmpty()) return
+        val session = online?.takeIf { it.scope == request.session.scope } ?: return
+        try {
+            val chapters = session.client.chapters(request.series.id)
+            if (reading === request) request.chapters = chapters
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            // Page images and progress remain available when only the chapter list fails.
+        }
+    }
+
+    fun openAdjacentChapter(request: PocketReading, target: KomgaBook) {
+        if (reading !== request || openingReader || target.seriesId != request.series.id) return
+        val download = downloads.items.firstOrNull { it.complete && !it.outdated && it.matches(target) }
+        when {
+            download != null -> openDownloaded(download, request.chapters)
+            online?.scope == request.session.scope -> openReader(request.series, target, refreshChapter = true, chapters = request.chapters)
+            else -> problem = "请连接服务器或先下载这一章。"
+        }
+    }
+
+    private fun showReader(next: PocketReading) {
+        val previous = reading
+        reading = next
+        if (previous != null) flushReader(previous, refreshHome = false)
+    }
+
     fun cancelOpeningReader() {
         openingGeneration++
         openingJob?.cancel()
@@ -421,15 +516,23 @@ internal class PocketModel(private val app: Application) : AndroidViewModel(app)
 
     fun closeReader() {
         val previous = reading ?: return
+        cancelOpeningReader()
         reading = null
+        flushReader(previous, refreshHome = true)
+    }
+
+    private fun flushReader(previous: PocketReading, refreshHome: Boolean) {
         scheduledSync?.cancel()
         scheduledSync = null
         viewModelScope.launch {
             val active = online?.takeIf { it.scope == previous.session.scope }
             if (active != null) {
                 sync(active, previous.chapter.id)
-                homeJob?.cancel()
-                reloadHome()
+                if (refreshHome) {
+                    homeJob?.cancel()
+                    homeJob = null
+                    reloadHome()
+                }
             }
         }
     }
@@ -521,7 +624,8 @@ internal class PocketModel(private val app: Application) : AndroidViewModel(app)
                     activeReader?.session === session && activeReader.chapter.id == conflict.bookId) {
                     val chapter = activeReader.chapter.copy(progress = conflict.remote)
                     val page = conflict.remote?.page?.takeUnless { conflict.remote.completed } ?: 1
-                    reading = PocketReading(session, activeReader.series, chapter, (page - 1).coerceIn(0, chapter.pageCount - 1))
+                    reading = PocketReading(session, activeReader.series, chapter, (page - 1).coerceIn(0, chapter.pageCount - 1),
+                        download = activeReader.download, chapters = activeReader.chapters)
                 }
                 reloadHome()
             } catch (cancelled: CancellationException) {

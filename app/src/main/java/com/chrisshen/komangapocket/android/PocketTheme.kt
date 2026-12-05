@@ -103,6 +103,9 @@ internal val ColorScheme.quietInk: Color
 internal val ColorScheme.apricot: Color
     get() = if (background.luminance() > 0.5f) Color(0xFFF7E8DB) else Color(0xFF3B2D27)
 
+internal val ColorScheme.lilac: Color
+    get() = if (background.luminance() > 0.5f) Color(0xFFEDE8F3) else Color(0xFF322A3D)
+
 internal val ColorScheme.settingsPaper: Color
     get() = if (background.luminance() > 0.5f) Color.White else surface
 

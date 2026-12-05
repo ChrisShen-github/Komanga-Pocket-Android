@@ -22,13 +22,23 @@ internal class PocketImages(context: Context, private val scope: String, private
     private val covers = object : LruCache<String, Bitmap>(24 * 1024 * 1024) {
         override fun sizeOf(key: String, value: Bitmap): Int = value.allocationByteCount
     }
-    private val pageDirectory = File(context.cacheDir, "komga-pages")
+    private val cacheRoot = File(context.cacheDir, "komga-pages")
+    private val scopeDirectory = scopedDirectory(context, scope)
+    @Volatile private var generation = 0L
 
     fun cachedCover(id: String): ImageBitmap? = covers.get(id)?.asImageBitmap()
 
     suspend fun cover(id: String): ImageBitmap? = coverRequests.withPermit {
         cachedCover(id)?.let { return@withPermit it }
-        val bytes = client.cover(id)
+        val entry = AtomicFile(File(scopeDirectory, "${key(id)}.cover"))
+        val requestGeneration = generation
+        val stored = withContext(Dispatchers.IO) {
+            diskLock.withLock {
+                val age = System.currentTimeMillis() - entry.baseFile.lastModified()
+                if (age in 0..coverMaxAgeMillis) readPage(entry, updateAccessTime = false) else null
+            }
+        }
+        val bytes = stored ?: client.cover(id)
         withContext(Dispatchers.IO) {
             val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
@@ -38,34 +48,73 @@ internal class PocketImages(context: Context, private val scope: String, private
             val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, BitmapFactory.Options().apply {
                 inSampleSize = sample
             }) ?: return@withContext null
-            covers.put(id, bitmap)
+            diskLock.withLock {
+                if (generation == requestGeneration) {
+                    covers.put(id, bitmap)
+                    if (stored == null && savePage(entry, bytes)) {
+                        trimCache(cacheRoot, ".cover", 64L * 1024 * 1024, 240)
+                    }
+                }
+            }
             bitmap.asImageBitmap()
         }
     }
 
     suspend fun page(book: KomgaBook, number: Int): ByteArray {
-        val entry = cacheEntry(book, number) ?: return client.page(book.id, number)
-        withContext(Dispatchers.IO) { diskLock.withLock { readPage(entry) } }?.let { return it }
+        val name = pageName(book, number) ?: return client.page(book.id, number)
+        val entry = AtomicFile(File(scopeDirectory, name))
+        val requestGeneration = generation
+        withContext(Dispatchers.IO) {
+            diskLock.withLock {
+                readPage(entry) ?: legacyPage(scopeDirectory, name)?.let { legacy ->
+                    readPage(legacy)?.also { bytes ->
+                        if (generation == requestGeneration && savePage(entry, bytes)) legacy.delete()
+                    }
+                }
+            }
+        }?.let { return it }
         val bytes = client.page(book.id, number)
         if (bytes.size in 1..maximumPageBytes) {
-            withContext(Dispatchers.IO) { diskLock.withLock { savePage(entry, bytes) } }
+            withContext(Dispatchers.IO) {
+                diskLock.withLock {
+                    if (generation == requestGeneration && savePage(entry, bytes)) {
+                        trimCache(cacheRoot, ".page", maximumCacheBytes, maximumCachePages)
+                    }
+                }
+            }
         }
         return bytes
     }
 
     suspend fun invalidatePage(book: KomgaBook, number: Int) {
-        val entry = cacheEntry(book, number) ?: return
-        withContext(Dispatchers.IO) { diskLock.withLock { entry.delete() } }
+        val name = pageName(book, number) ?: return
+        withContext(Dispatchers.IO) {
+            diskLock.withLock {
+                AtomicFile(File(scopeDirectory, name)).delete()
+                legacyPage(scopeDirectory, name)?.delete()
+            }
+        }
     }
 
-    private fun cacheEntry(book: KomgaBook, number: Int): AtomicFile? {
+    private fun pageName(book: KomgaBook, number: Int): String? {
         val revision = book.revision ?: return null
-        val key = digest("$scope\n${book.id}\n$revision\n$number".encodeToByteArray())
-            .joinToString("") { (it.toInt() and 0xff).toString(16).padStart(2, '0') }
-        return AtomicFile(File(pageDirectory, "$key.page"))
+        return "${key("$scope\n${book.id}\n$revision\n$number")}.page"
     }
 
-    private fun readPage(entry: AtomicFile): ByteArray? {
+    private fun legacyPage(directory: File, name: String): AtomicFile? {
+        if (File(directory, ".cleared").exists()) return null
+        return AtomicFile(File(cacheRoot, name))
+    }
+
+    suspend fun clearCache() = withContext(Dispatchers.IO) {
+        diskLock.withLock {
+            generation++
+            covers.evictAll()
+            clearFiles(scopeDirectory)
+        }
+    }
+
+    private fun readPage(entry: AtomicFile, updateAccessTime: Boolean = true): ByteArray? {
         if (!entry.baseFile.exists()) return null
         val content = try {
             if (entry.baseFile.length() !in (digestBytes + 1L)..(maximumPageBytes + digestBytes).toLong()) {
@@ -81,15 +130,15 @@ internal class PocketImages(context: Context, private val scope: String, private
             entry.delete()
             return null
         }
-        entry.baseFile.setLastModified(System.currentTimeMillis())
+        if (updateAccessTime) entry.baseFile.setLastModified(System.currentTimeMillis())
         return bytes
     }
 
-    private fun savePage(entry: AtomicFile, bytes: ByteArray) {
+    private fun savePage(entry: AtomicFile, bytes: ByteArray): Boolean {
         val output = try {
             entry.startWrite()
         } catch (_: IOException) {
-            return
+            return false
         }
         try {
             output.write(digest(bytes))
@@ -97,15 +146,18 @@ internal class PocketImages(context: Context, private val scope: String, private
             entry.finishWrite(output)
         } catch (_: IOException) {
             entry.failWrite(output)
-            return
+            return false
         }
+        return true
+    }
 
-        val files = pageDirectory.listFiles { file -> file.name.endsWith(".page") }.orEmpty()
+    private fun trimCache(root: File, suffix: String, maximumBytes: Long, maximumCount: Int) {
+        val files = root.walkTopDown().filter { it.isFile && it.name.endsWith(suffix) }.toList()
         var total = files.sumOf(File::length)
         var count = files.size
-        if (total <= maximumCacheBytes && count <= maximumCachePages) return
+        if (total <= maximumBytes && count <= maximumCount) return
         for (file in files.sortedBy(File::lastModified)) {
-            if (total <= maximumCacheBytes && count <= maximumCachePages) break
+            if (total <= maximumBytes && count <= maximumCount) break
             val length = file.length()
             if (file.delete()) {
                 total -= length
@@ -114,13 +166,36 @@ internal class PocketImages(context: Context, private val scope: String, private
         }
     }
 
-    private companion object {
-        val diskLock = Mutex()
-        const val digestBytes = 32
-        const val maximumPageBytes = 24 * 1024 * 1024
-        const val maximumCacheBytes = 192L * 1024 * 1024
-        const val maximumCachePages = 400
+    companion object {
+        private val diskLock = Mutex()
+        private const val digestBytes = 32
+        private const val coverMaxAgeMillis = 24 * 60 * 60 * 1000L
+        private const val maximumPageBytes = 24 * 1024 * 1024
+        private const val maximumCacheBytes = 192L * 1024 * 1024
+        private const val maximumCachePages = 400
 
-        fun digest(bytes: ByteArray): ByteArray = MessageDigest.getInstance("SHA-256").digest(bytes)
+        private fun digest(bytes: ByteArray): ByteArray = MessageDigest.getInstance("SHA-256").digest(bytes)
+
+        private fun key(value: String): String = digest(value.encodeToByteArray())
+            .joinToString("") { (it.toInt() and 0xff).toString(16).padStart(2, '0') }
+
+        private fun scopedDirectory(context: Context, scope: String) = File(context.cacheDir, "komga-pages/account-$scope")
+
+        private fun clearFiles(directory: File) {
+            if (!directory.isDirectory && !directory.mkdirs()) throw IOException("无法打开本机缓存。")
+            // Files from older versions had no account folder. Skip their lazy migration after an explicit clear.
+            File(directory, ".cleared").createNewFile()
+            directory.listFiles().orEmpty().filter { it.isFile && it.name != ".cleared" }.forEach {
+                if (!it.delete()) throw IOException("部分本机缓存暂时无法清除。")
+            }
+        }
+
+        suspend fun size(context: Context, scope: String): Long = withContext(Dispatchers.IO) {
+            diskLock.withLock { scopedDirectory(context, scope).listFiles().orEmpty().filter(File::isFile).sumOf(File::length) }
+        }
+
+        suspend fun clear(context: Context, scope: String) = withContext(Dispatchers.IO) {
+            diskLock.withLock { clearFiles(scopedDirectory(context, scope)) }
+        }
     }
 }

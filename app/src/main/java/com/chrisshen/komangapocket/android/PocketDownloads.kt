@@ -1,6 +1,8 @@
 package com.chrisshen.komangapocket.android
 
 import android.content.Context
+import android.content.Intent
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -13,6 +15,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 
 internal class PocketDownloads(context: Context, private val jobs: CoroutineScope) {
+    private val application = context.applicationContext
     private val store = PocketDownloadStore(context)
     private var scope: String? = null
     private var client: KomgaClient? = null
@@ -21,6 +24,10 @@ internal class PocketDownloads(context: Context, private val jobs: CoroutineScop
     private val commands = mutableMapOf<String, Any>()
     private var restoring = false
     private var loaded = false
+    private var windowVisible = false
+    private var pausedBySystem = false
+    private var serviceRequested = false
+    private var preparingDownloads by mutableIntStateOf(0)
 
     var items by mutableStateOf<List<PocketDownload>>(emptyList())
         private set
@@ -72,7 +79,7 @@ internal class PocketDownloads(context: Context, private val jobs: CoroutineScop
 
     fun request(series: KomgaSeries, chapter: KomgaBook, replaceOutdated: Boolean = false) {
         if (items.any { it.id == chapter.id && it.queuedAt != null && it.id !in failures }) return
-        command(chapter.id) { account, currentCommand ->
+        command(chapter.id, preparesDownload = true) { account, currentCommand ->
             val current = client?.book(chapter.id) ?: chapter
             currentCoroutineContext().ensureActive()
             if (!currentCommand()) return@command
@@ -109,6 +116,44 @@ internal class PocketDownloads(context: Context, private val jobs: CoroutineScop
     }
 
     fun dismissProblem() { problem = null }
+
+    fun setWindowVisible(visible: Boolean) {
+        windowVisible = visible
+        if (visible) {
+            pausedBySystem = false
+            start()
+            requestService()
+        }
+    }
+
+    fun foregroundProgress(): PocketTransferProgress? {
+        val item = items.firstOrNull { it.id == transferring }
+        return when {
+            item != null -> PocketTransferProgress(item.pages.size, item.chapter.pageCount)
+            transferring != null || preparingDownloads > 0 -> PocketTransferProgress()
+            else -> null
+        }
+    }
+
+    fun onServiceStopped() {
+        serviceRequested = false
+        requestService()
+    }
+
+    fun onServiceTimeout() {
+        pausedBySystem = true
+        stopWorker()
+    }
+
+    private fun requestService() {
+        if (serviceRequested || !windowVisible || pausedBySystem || foregroundProgress() == null) return
+        try {
+            application.startForegroundService(Intent(application, PocketDownloadService::class.java))
+            serviceRequested = true
+        } catch (_: IllegalStateException) {
+            // The window can leave the foreground before the system processes the request.
+        }
+    }
 
     suspend fun prepareRead(account: String, item: PocketDownload): PocketDownload {
         if (scope != account) throw IOException("当前服务器已切换。")
@@ -161,11 +206,15 @@ internal class PocketDownloads(context: Context, private val jobs: CoroutineScop
         throw failure
     }
 
-    private fun command(id: String, action: suspend (String, () -> Boolean) -> Unit) {
+    private fun command(id: String, preparesDownload: Boolean = false, action: suspend (String, () -> Boolean) -> Unit) {
         val account = scope ?: return
         if (restoring || id in commands) return
         val token = Any()
         commands[id] = token
+        if (preparesDownload) {
+            preparingDownloads++
+            requestService()
+        }
         val current = { scope == account && commands[id] === token }
         jobs.launch {
             try {
@@ -178,6 +227,7 @@ internal class PocketDownloads(context: Context, private val jobs: CoroutineScop
                 )
             } finally {
                 if (commands[id] === token) commands.remove(id)
+                if (preparesDownload) preparingDownloads--
                 start()
             }
         }
@@ -186,12 +236,13 @@ internal class PocketDownloads(context: Context, private val jobs: CoroutineScop
     private fun start() {
         val account = scope ?: return
         val source = client ?: return
-        if (restoring || worker != null) return
+        if (restoring || worker != null || pausedBySystem) return
         val target = items.filter { it.queuedAt != null && !it.complete && !it.outdated &&
             it.id !in failures && it.id !in commands }.minByOrNull { requireNotNull(it.queuedAt) } ?: return
         val token = Any()
         workingToken = token
         transferring = target.id
+        requestService()
         worker = jobs.launch {
             try {
                 transfer(account, source, target, token)

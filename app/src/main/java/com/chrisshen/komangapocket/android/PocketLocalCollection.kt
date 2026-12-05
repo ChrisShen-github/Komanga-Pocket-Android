@@ -27,10 +27,13 @@ internal data class PocketHistoryItem(
 
 internal data class PocketFavoriteFolder(val id: String, val name: String, val series: List<KomgaSeries> = emptyList())
 
+internal data class PocketReaderBookmark(val chapterId: String, val revision: String?, val page: Int)
+
 internal data class PocketShelf(
     val history: List<PocketHistoryItem> = emptyList(),
     val readingDays: Set<Long> = emptySet(),
     val folders: List<PocketFavoriteFolder> = emptyList(),
+    val bookmarks: Set<PocketReaderBookmark> = emptySet(),
 )
 
 internal class PocketLocalCollection(context: Context, private val jobs: CoroutineScope) {
@@ -108,6 +111,24 @@ internal class PocketLocalCollection(context: Context, private val jobs: Corouti
         })
     }
 
+    fun bookmarkPages(scope: String, chapter: KomgaBook): Set<Int> {
+        if (activeScope != scope) return emptySet()
+        return shelf.bookmarks.asSequence()
+            .filter { it.chapterId == chapter.id && it.revision == chapter.revision && it.page in 1..chapter.pageCount }
+            .map { it.page - 1 }.toSet()
+    }
+
+    fun toggleBookmark(scope: String, chapter: KomgaBook, page: Int) {
+        if (activeScope != scope || page !in 1..chapter.pageCount) return
+        val bookmark = PocketReaderBookmark(chapter.id, chapter.revision, page)
+        edit(errorMessage = "无法保存书签。") { current ->
+            val bookmarks = current.bookmarks.filterNot {
+                it.chapterId == chapter.id && it.revision != chapter.revision
+            }.toSet()
+            current.copy(bookmarks = if (bookmark in bookmarks) bookmarks - bookmark else bookmarks + bookmark)
+        }
+    }
+
     fun dismissProblem() { problem = null }
 
     private fun availableName(shelf: PocketShelf, raw: String, except: String? = null): String {
@@ -119,7 +140,7 @@ internal class PocketLocalCollection(context: Context, private val jobs: Corouti
         return name
     }
 
-    private fun edit(transform: (PocketShelf) -> PocketShelf) {
+    private fun edit(errorMessage: String = "无法保存收藏。", transform: (PocketShelf) -> PocketShelf) {
         val account = activeScope ?: return
         if (!loaded) return
         jobs.launch {
@@ -128,7 +149,7 @@ internal class PocketLocalCollection(context: Context, private val jobs: Corouti
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
-                if (activeScope == account) problem = (failure as? NameError)?.message ?: "无法保存收藏。"
+                if (activeScope == account) problem = (failure as? NameError)?.message ?: errorMessage
             }
         }
     }
@@ -161,6 +182,10 @@ internal class PocketLocalCollection(context: Context, private val jobs: Corouti
                 PocketFavoriteFolder(it.getString("id"), it.getString("name"),
                     it.getJSONArray("members").localObjects().map(JSONObject::localSeries))
             },
+            bookmarks = json.optJSONArray("bookmarks")?.localObjects()?.mapTo(mutableSetOf()) {
+                PocketReaderBookmark(it.getString("chapterId"), it.optString("revision").takeIf(String::isNotEmpty),
+                    it.getInt("page"))
+            }.orEmpty(),
         )
     }
 
@@ -170,6 +195,9 @@ internal class PocketLocalCollection(context: Context, private val jobs: Corouti
                 .put("page", it.page).put("completed", it.completed).put("updated", it.updated)
         }))
         .put("days", JSONArray(readingDays.toList()))
+        .put("bookmarks", JSONArray(bookmarks.map {
+            JSONObject().put("chapterId", it.chapterId).put("revision", it.revision.orEmpty()).put("page", it.page)
+        }))
         .put("folders", JSONArray(folders.map { folder ->
             JSONObject().put("id", folder.id).put("name", folder.name)
                 .put("members", JSONArray(folder.series.map(KomgaSeries::localJson)))

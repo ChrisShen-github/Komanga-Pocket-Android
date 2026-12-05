@@ -49,6 +49,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.automirrored.filled.MenuBook
 import androidx.compose.material.icons.filled.Bookmark
+import androidx.compose.material.icons.filled.CollectionsBookmark
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.ChevronLeft
@@ -58,6 +59,7 @@ import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.RadioButtonUnchecked
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.NorthEast
 import androidx.compose.material.icons.automirrored.outlined.MenuBook
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -117,10 +119,12 @@ class MainActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
+        pocket.downloads.setWindowVisible(true)
         pocket.returnToForeground()
     }
 
     override fun onStop() {
+        pocket.downloads.setWindowVisible(false)
         pocket.flushProgress()
         super.onStop()
     }
@@ -158,15 +162,17 @@ private data class PocketPane(
     val tab: PocketTab,
     val detail: PocketDetailData?,
     val account: PocketAccountPage?,
+    val collection: KomgaCollection?,
 ) {
     val key = when {
         detail != null -> "detail-${detail.series.id}"
         account != null -> "account-${account.name}"
+        collection != null -> "collection-${collection.id}"
         else -> tab.name
     }
     val depth = when {
         detail != null -> 2
-        account != null -> 1
+        account != null || collection != null -> 1
         else -> 0
     }
 }
@@ -185,7 +191,6 @@ private fun PocketApp(model: PocketModel? = null, settings: PocketSettings? = mo
     var accountPage by rememberSaveable { mutableStateOf<PocketAccountPage?>(null) }
     var favoritesOpen by rememberSaveable { mutableStateOf(false) }
     var favoritesForDetail by rememberSaveable { mutableStateOf(false) }
-    var readerSettingsOpen by rememberSaveable { mutableStateOf(false) }
     var searchRequest by rememberSaveable { mutableStateOf(false) }
     val stateHolder = rememberSaveableStateHolder()
     val colors = MaterialTheme.colorScheme
@@ -201,6 +206,10 @@ private fun PocketApp(model: PocketModel? = null, settings: PocketSettings? = mo
     val reading = model?.reading
     val demoChapter = if (demo) DemoCatalog.chapters("rain", demoPage).firstOrNull { it.id == demoChapterId } else null
     val routeScope = online?.scope ?: model?.savedServer?.scope ?: if (demo) "demo" else "offline"
+    var collectionId by rememberSaveable(routeScope) { mutableStateOf<String?>(null) }
+    var collectionName by rememberSaveable(routeScope) { mutableStateOf("") }
+    val collection = collectionId?.takeIf { selectedTab == PocketTab.Home && online != null }
+        ?.let { KomgaCollection(it, collectionName) }
     val readerActive = reading != null || demoChapter != null
     val lightChrome = colors.background.luminance() > 0.5f
     val focus = LocalFocusManager.current
@@ -222,9 +231,6 @@ private fun PocketApp(model: PocketModel? = null, settings: PocketSettings? = mo
     }
     LaunchedEffect(completedConnectionId) {
         if (completedConnectionId != null && completedConnectionId != connectionIdAtOpen) showingForm = false
-    }
-    LaunchedEffect(reading, demoChapter?.id) {
-        if (reading == null && demoChapter == null) readerSettingsOpen = false
     }
 
     fun openConnection(serverId: String? = model?.savedServer?.id) {
@@ -257,13 +263,14 @@ private fun PocketApp(model: PocketModel? = null, settings: PocketSettings? = mo
         }
     }
 
-    BackHandler(!showingForm && !readerSettingsOpen && !favoritesOpen && (reading != null || demoChapter != null || detail != null ||
+    BackHandler(!showingForm && !favoritesOpen && (reading != null || demoChapter != null || detail != null || collection != null ||
         model?.openingReader == true || selectedTab != PocketTab.Home || demo && model != null)) {
         when {
             reading != null -> model.closeReader()
             demoChapter != null -> demoChapterId = null
             model?.openingReader == true -> model.cancelOpeningReader()
             detail != null -> closeDetail()
+            collection != null -> collectionId = null
             selectedTab == PocketTab.Me && accountPage != null -> accountPage = null
             selectedTab != PocketTab.Home -> selectedTab = PocketTab.Home
             else -> demoMode = false
@@ -273,6 +280,7 @@ private fun PocketApp(model: PocketModel? = null, settings: PocketSettings? = mo
     if (model != null) PocketConnectionDialogs(model)
 
     if (reading != null) {
+        LaunchedEffect(reading, online) { model.loadReaderChapters(reading) }
         key(reading) {
             PocketReaderEntrance {
                 PocketReader(
@@ -281,7 +289,14 @@ private fun PocketApp(model: PocketModel? = null, settings: PocketSettings? = mo
                     pageCount = reading.chapter.pageCount,
                     startPage = reading.startPage,
                     preferences = readerPreferences,
-                    onSettings = { readerSettingsOpen = true },
+                    settings = settings,
+                    actions = PocketReaderActions(
+                        previousChapter = reading.adjacentChapter(-1)?.let { { model.openAdjacentChapter(reading, it) } },
+                        nextChapter = reading.adjacentChapter(1)?.let { { model.openAdjacentChapter(reading, it) } },
+                        switchingChapter = model.openingReader,
+                        bookmarks = model.localCollection.bookmarkPages(reading.session.scope, reading.chapter),
+                        toggleBookmark = { page -> model.localCollection.toggleBookmark(reading.session.scope, reading.chapter, page + 1) },
+                    ),
                     loadPage = { page ->
                         val download = reading.download
                         if (download == null) reading.session.images.page(reading.chapter, page + 1)
@@ -295,32 +310,34 @@ private fun PocketApp(model: PocketModel? = null, settings: PocketSettings? = mo
                 )
             }
         }
-        if (readerSettingsOpen && settings != null) {
-            PocketReaderSettingsSheet(settings, onDismiss = { readerSettingsOpen = false })
-        }
         return
     }
     if (demoChapter != null) {
+        val demoSeries = DemoCatalog.series.first()
+        val chapters = DemoCatalog.chapters(demoSeries.id, demoPage)
+        val index = chapters.indexOfFirst { it.id == demoChapter.id }
         key(demoChapter.id) {
             PocketReaderEntrance {
                 PocketReader(
-                    title = DemoCatalog.series.first().title, chapter = demoChapter.title,
+                    title = demoSeries.title, chapter = demoChapter.title,
                     pages = DemoCatalog.pages, startPage = demoStart,
                     preferences = readerPreferences,
-                    onSettings = if (settings == null) null else ({ readerSettingsOpen = true }),
+                    settings = settings,
+                    actions = PocketReaderActions(
+                        previousChapter = chapters.getOrNull(index - 1)?.let { { openChapter(demoSeries, it) } },
+                        nextChapter = chapters.getOrNull(index + 1)?.let { { openChapter(demoSeries, it) } },
+                    ),
                     onPageChanged = { if (demoChapter.id == "rain-2") demoPage = it + 1 },
                     onBack = { demoChapterId = null },
                 )
             }
-        }
-        if (readerSettingsOpen && settings != null) {
-            PocketReaderSettingsSheet(settings, onDismiss = { readerSettingsOpen = false })
         }
         return
     }
 
     fun selectTab(tab: PocketTab) {
         selectedTab = tab
+        collectionId = null
         closeDetail()
     }
 
@@ -333,8 +350,8 @@ private fun PocketApp(model: PocketModel? = null, settings: PocketSettings? = mo
         val wide = maxWidth >= PocketMetrics.expandedWindow
         val sidebar = maxWidth >= PocketMetrics.mediumWindow
         val keyboardVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
-        val floatingNavigation = !sidebar && detail == null && !keyboardVisible
-        val pane = PocketPane(selectedTab, detail, accountPage.takeIf { selectedTab == PocketTab.Me && model != null })
+        val floatingNavigation = !sidebar && detail == null && collection == null && !keyboardVisible
+        val pane = PocketPane(selectedTab, detail, accountPage.takeIf { selectedTab == PocketTab.Me && model != null }, collection)
         Scaffold(
             containerColor = colors.background,
             contentWindowInsets = WindowInsets.safeDrawing,
@@ -366,6 +383,7 @@ private fun PocketApp(model: PocketModel? = null, settings: PocketSettings? = mo
                                 stateHolder.SaveableStateProvider("$routeScope-${visiblePane.key}") {
                                     val visibleDetail = visiblePane.detail
                                     val page = visiblePane.account
+                                    val visibleCollection = visiblePane.collection
                                     if (visibleDetail != null) {
                                         PocketDetail(visibleDetail, model?.openingReader == true, ::closeDetail,
                                             onRetry = { model?.openDetail(visibleDetail.series) },
@@ -385,10 +403,14 @@ private fun PocketApp(model: PocketModel? = null, settings: PocketSettings? = mo
                                         )
                                     } else when (visiblePane.tab) {
                                         PocketTab.Home -> when {
+                                            visibleCollection != null && online != null -> PocketCollection(
+                                                visibleCollection, online.client, onBack = { collectionId = null },
+                                                onDetails = ::openDetails,
+                                            )
                                             demo -> PocketHome(
                                                 PocketLoad.Ready(PocketHomeData(
                                                     DemoCatalog.series.drop(1),
-                                                    PocketResume(DemoCatalog.series.first(), DemoCatalog.chapters("rain", demoPage).last()),
+                                                    listOf(PocketResume(DemoCatalog.series.first(), DemoCatalog.chapters("rain", demoPage).last())),
                                                 )), scrollClearance, false,
                                                 onSearch = { searchRequest = true; selectTab(PocketTab.Library) },
                                                 onLibrary = { selectTab(PocketTab.Library) }, onDetails = ::openDetails,
@@ -399,6 +421,10 @@ private fun PocketApp(model: PocketModel? = null, settings: PocketSettings? = mo
                                                 onSearch = { searchRequest = true; selectTab(PocketTab.Library) },
                                                 onLibrary = { selectTab(PocketTab.Library) }, onDetails = ::openDetails,
                                                 onResume = ::openChapter, onRetry = model::reloadHome,
+                                                onCollection = { selected ->
+                                                    collectionId = selected.id
+                                                    collectionName = selected.name
+                                                },
                                             )
                                             else -> PocketWelcome(scrollClearance, model, { openConnection() }, ::showDemo)
                                         }
@@ -611,13 +637,15 @@ private fun PocketHome(
     onDetails: (KomgaSeries) -> Unit,
     onResume: (KomgaSeries, KomgaBook) -> Unit,
     onRetry: () -> Unit,
+    onCollection: (KomgaCollection) -> Unit = {},
 ) {
     val online = LocalPocketOnline.current
     val data = (state as? PocketLoad.Ready<PocketHomeData>)?.value
-    val resume = data?.resume?.let { entry ->
-        online?.readingRevision
+    online?.readingRevision
+    val resumes = data?.resume.orEmpty().map { entry ->
         entry.copy(chapter = entry.chapter.copy(progress = online?.sync?.current(entry.chapter) ?: entry.chapter.progress))
-    }?.takeIf { it.chapter.progress?.completed != true }
+    }.filter { it.chapter.progress?.completed != true }
+    val resume = resumes.firstOrNull()
     LazyColumn(
         Modifier.widthIn(max = PocketMetrics.homeMax).fillMaxSize(),
         contentPadding = PaddingValues(
@@ -630,7 +658,8 @@ private fun PocketHome(
         when (state) {
             PocketLoad.Loading -> item { PocketLoading("正在加载首页") }
             is PocketLoad.Failed -> item { PocketRetry(state.message, onRetry) }
-            is PocketLoad.Ready -> if (state.value.recent.isEmpty() && resume == null) {
+            is PocketLoad.Ready -> if (state.value.recent.isEmpty() && state.value.updated.isEmpty() &&
+                state.value.collections.isEmpty() && resume == null) {
                 item { Text("这个账号的漫画库暂无作品。", color = MaterialTheme.colorScheme.onSurfaceVariant) }
             }
         }
@@ -657,8 +686,21 @@ private fun PocketHome(
                 }
             }
         }
+        if (resumes.size > 1) item {
+            CoverShelf("正在阅读", resumes.drop(1).map(PocketResume::series), onDetails)
+        }
         val recent = data?.recent.orEmpty()
-        if (recent.isNotEmpty()) item { CoverShelf(recent, online != null, onDetails, onLibrary) }
+        if (recent.isNotEmpty()) item {
+            val library = if (online == null) onLibrary else null
+            CoverShelf(if (library == null) "最近入库" else "漫画库", recent, onDetails, library, divider = true)
+        }
+        val collections = data?.collections.orEmpty()
+        if (collections.isNotEmpty()) item { FeaturedCollections(collections, onCollection) }
+        val updated = data?.updated.orEmpty()
+        if (updated.isNotEmpty()) item {
+            if (updated.size > 3) CoverShelf("最近更新", updated, onDetails)
+            else RecentUpdates(updated, onDetails)
+        }
     }
 }
 
@@ -704,23 +746,153 @@ private fun FinishHero(resume: PocketResume, openingReader: Boolean, onResume: (
 }
 
 @Composable
-private fun CoverShelf(books: List<KomgaSeries>, live: Boolean, onDetails: (KomgaSeries) -> Unit, onLibrary: () -> Unit) {
-    val libraryInteractions = remember { MutableInteractionSource() }
+private fun CoverShelf(
+    title: String,
+    books: List<KomgaSeries>,
+    onDetails: (KomgaSeries) -> Unit,
+    onLibrary: (() -> Unit)? = null,
+    divider: Boolean = false,
+) {
     Column(verticalArrangement = Arrangement.spacedBy(PocketMetrics.md)) {
-        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+        if (divider) HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween) {
-            SectionTitle(if (live) "最近入库" else "漫画库")
-            TextButton(onClick = onLibrary, interactionSource = libraryInteractions,
-                modifier = Modifier.pocketPress(libraryInteractions)) {
-                Icon(Icons.Default.ChevronRight, null, Modifier.size(PocketMetrics.md))
-                Spacer(Modifier.width(PocketMetrics.xxs))
-                Text("查看全部")
+            SectionTitle(title)
+            if (onLibrary != null) {
+                val libraryInteractions = remember { MutableInteractionSource() }
+                TextButton(onClick = onLibrary, interactionSource = libraryInteractions,
+                    modifier = Modifier.pocketPress(libraryInteractions)) {
+                    Icon(Icons.Default.ChevronRight, null, Modifier.size(PocketMetrics.md))
+                    Spacer(Modifier.width(PocketMetrics.xxs))
+                    Text("查看全部")
+                }
             }
         }
         LazyRow(horizontalArrangement = Arrangement.spacedBy(PocketMetrics.sm)) {
-            items(books, key = { it.id }) { book ->
+            items(books.take(10), key = { it.id }) { book ->
                 CoverTile(book, Modifier.width(PocketMetrics.coverShelf), showAuthor = false, onClick = { onDetails(book) })
+            }
+        }
+    }
+}
+
+@Composable
+private fun FeaturedCollections(collections: List<KomgaCollection>, onOpen: (KomgaCollection) -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    val largeText = LocalDensity.current.fontScale >= 1.45f
+    Column(verticalArrangement = Arrangement.spacedBy(PocketMetrics.sm)) {
+        SectionTitle("精选专题")
+        LazyRow(horizontalArrangement = Arrangement.spacedBy(PocketMetrics.sm)) {
+            items(collections, key = KomgaCollection::id) { collection ->
+                val interaction = remember { MutableInteractionSource() }
+                Column(
+                    Modifier.width(if (largeText) 232.dp else 168.dp).pocketPress(interaction)
+                        .clip(MaterialTheme.shapes.medium).background(colors.lilac)
+                        .clickable(interaction, LocalIndication.current, role = Role.Button, onClick = { onOpen(collection) })
+                        .padding(PocketMetrics.md),
+                    verticalArrangement = Arrangement.spacedBy(PocketMetrics.xs),
+                ) {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Icon(Icons.Default.CollectionsBookmark, null, Modifier.size(PocketMetrics.gutter), tint = colors.primary)
+                        Icon(Icons.Default.NorthEast, null, Modifier.size(PocketMetrics.md), tint = colors.quietInk)
+                    }
+                    Text(collection.name, style = MaterialTheme.typography.titleMedium,
+                        maxLines = if (largeText) Int.MAX_VALUE else 2, overflow = TextOverflow.Ellipsis)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun RecentUpdates(books: List<KomgaSeries>, onDetails: (KomgaSeries) -> Unit) {
+    Column(verticalArrangement = Arrangement.spacedBy(PocketMetrics.sm)) {
+        SectionTitle("最近更新")
+        BoxWithConstraints {
+            val columns = if (maxWidth >= PocketMetrics.mediumWindow && LocalDensity.current.fontScale < 1.45f) 2 else 1
+            Column(Modifier.widthIn(max = if (columns == 1) 416.dp else PocketMetrics.homeMax),
+                verticalArrangement = Arrangement.spacedBy(PocketMetrics.xs)) {
+                books.chunked(columns).forEach { row ->
+                    Row(horizontalArrangement = Arrangement.spacedBy(PocketMetrics.sm)) {
+                        for (book in row) {
+                            RecentUpdateRow(book, Modifier.weight(1f)) { onDetails(book) }
+                        }
+                        if (row.size < columns) Spacer(Modifier.weight(1f))
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun RecentUpdateRow(book: KomgaSeries, modifier: Modifier, onDetails: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    val interaction = remember { MutableInteractionSource() }
+    val largeText = LocalDensity.current.fontScale >= 1.45f
+    Row(
+        modifier.pocketPress(interaction).clip(MaterialTheme.shapes.medium).background(colors.surface)
+            .clickable(interaction, LocalIndication.current, role = Role.Button, onClick = onDetails)
+            .padding(PocketMetrics.xs),
+        horizontalArrangement = Arrangement.spacedBy(PocketMetrics.sm),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Cover(book, Modifier.width(60.dp))
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(PocketMetrics.xxs)) {
+            Text(book.title, style = MaterialTheme.typography.titleMedium,
+                maxLines = if (largeText) Int.MAX_VALUE else 2, overflow = TextOverflow.Ellipsis)
+            if (book.author.isNotBlank()) {
+                Text(book.author, color = colors.quietInk, style = MaterialTheme.typography.bodySmall,
+                    maxLines = if (largeText) Int.MAX_VALUE else 1, overflow = TextOverflow.Ellipsis)
+            }
+        }
+        Icon(Icons.Default.ChevronRight, null, Modifier.size(PocketMetrics.md), tint = colors.primary)
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun PocketCollection(
+    collection: KomgaCollection,
+    client: KomgaClient,
+    onBack: () -> Unit,
+    onDetails: (KomgaSeries) -> Unit,
+) {
+    var reload by remember { mutableIntStateOf(0) }
+    val state by produceState<PocketLoad<List<KomgaSeries>>>(PocketLoad.Loading, client, collection.id, reload) {
+        value = PocketLoad.Loading
+        value = try {
+            PocketLoad.Ready(client.collectionSeries(collection.id))
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            PocketLoad.Failed(failure.komgaMessage("专题加载失败，请重试。"))
+        }
+    }
+    androidx.compose.material3.pulltorefresh.PullToRefreshBox(
+        isRefreshing = state is PocketLoad.Loading && reload > 0,
+        onRefresh = { if (state !is PocketLoad.Loading) reload++ },
+        modifier = Modifier.widthIn(max = PocketMetrics.detailMax).fillMaxSize(),
+    ) {
+        LazyVerticalGrid(
+            GridCells.Adaptive(if (LocalDensity.current.fontScale >= 1.45f) 146.dp else 100.dp),
+            contentPadding = PaddingValues(PocketMetrics.gutter),
+            horizontalArrangement = Arrangement.spacedBy(PocketMetrics.sm),
+            verticalArrangement = Arrangement.spacedBy(PocketMetrics.md),
+        ) {
+            item(span = { GridItemSpan(maxLineSpan) }) { AccountTitleBar(collection.name, onBack = onBack) }
+            when (val result = state) {
+                PocketLoad.Loading -> item(span = { GridItemSpan(maxLineSpan) }) { PocketLoading("正在加载专题") }
+                is PocketLoad.Failed -> item(span = { GridItemSpan(maxLineSpan) }) { PocketRetry(result.message) { reload++ } }
+                is PocketLoad.Ready -> if (result.value.isEmpty()) {
+                    item(span = { GridItemSpan(maxLineSpan) }) {
+                        Text("专题暂无漫画", color = MaterialTheme.colorScheme.quietInk)
+                    }
+                } else {
+                    items(result.value, key = KomgaSeries::id) { book ->
+                        CoverTile(book, Modifier.fillMaxWidth()) { onDetails(book) }
+                    }
+                }
             }
         }
     }

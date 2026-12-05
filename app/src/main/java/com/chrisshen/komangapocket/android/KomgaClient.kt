@@ -28,6 +28,8 @@ class KomgaException(
     internal val isTransportFailure: Boolean = false,
 ) : IOException(message)
 
+internal data class KomgaCollection(val id: String, val name: String)
+
 class KomgaClient(credentials: KomgaCredentials) {
     val address = canonicalAddress(credentials.address)
     private val authorization = makeAuthorization(credentials)
@@ -52,6 +54,36 @@ class KomgaClient(credentials: KomgaCredentials) {
     internal suspend fun catalogIndexPage(page: Int): KomgaSeriesPage =
         seriesPage("", page, false, CATALOG_INDEX_PAGE_SIZE)
 
+    internal suspend fun recentSeries(updated: Boolean): List<KomgaSeries> {
+        val feed = if (updated) "updated" else "new"
+        val result = getObject("api/v1/series/$feed", Target.Listing,
+            paging(0, 12, emptyList()) + ("deleted" to "false"))
+        return result.pageContent(0).seriesItems()
+    }
+
+    internal suspend fun collections(): List<KomgaCollection> {
+        val result = getObject("api/v1/collections", Target.Listing, paging(0, 12, emptyList()))
+        return result.pageContent(0).objects().mapNotNull { item ->
+            val id = runCatching { item.identifier("id") }.getOrNull() ?: return@mapNotNull null
+            val name = item.text("name").trim().takeIf(String::isNotEmpty) ?: return@mapNotNull null
+            KomgaCollection(id, name)
+        }.distinctBy(KomgaCollection::id)
+    }
+
+    internal suspend fun collectionSeries(collectionId: String): List<KomgaSeries> {
+        val path = "api/v1/collections/${validatedIdentifier(collectionId)}/series"
+        val collected = linkedMapOf<String, KomgaSeries>()
+        var page = 0
+        while (true) {
+            val result = getObject(path, Target.Listing, paging(page, 50, emptyList()) + ("deleted" to "false"))
+            val content = result.pageContent(page)
+            val oldSize = collected.size
+            content.seriesItems().forEach { collected.putIfAbsent(it.id, it) }
+            page = result.nextPage(page, content) ?: return collected.values.toList()
+            if (oldSize == collected.size) invalidResponse()
+        }
+    }
+
     private suspend fun seriesPage(query: String, page: Int, sortByTitle: Boolean, pageSize: Int): KomgaSeriesPage {
         if (page < 0) throw KomgaException("漫画库分页无效，请刷新后重试。")
         val search = catalogSearch(query)
@@ -67,7 +99,7 @@ class KomgaClient(credentials: KomgaCredentials) {
             legacy = legacySeriesList, rememberLegacy = { legacySeriesList = true },
         )
         val content = result.pageContent(page)
-        val items = content.objects().filterNot { it.optBoolean("deleted") }.map { it.toSeries() }
+        val items = content.seriesItems()
         val total = result.optLong("totalElements", page.toLong() * pageSize + items.size)
         return KomgaSeriesPage(items, total.coerceIn(0L, Int.MAX_VALUE.toLong()).toInt(), result.nextPage(page, content))
     }
@@ -169,8 +201,11 @@ class KomgaClient(credentials: KomgaCredentials) {
         return fallback
     }
 
-    private suspend fun getObject(path: String, target: Target): JSONObject =
-        json(path, target) as? JSONObject ?: invalidResponse()
+    private suspend fun getObject(
+        path: String,
+        target: Target,
+        query: List<Pair<String, String>> = emptyList(),
+    ): JSONObject = json(path, target, query) as? JSONObject ?: invalidResponse()
 
     private suspend fun json(
         path: String,
@@ -464,6 +499,8 @@ private fun validatedIdentifier(value: String): String = value.takeIf(validIdent
 private fun JSONObject.identifier(field: String): String = validatedIdentifier(text(field))
 
 private fun JSONArray.objects(): List<JSONObject> = List(length()) { index -> optJSONObject(index) ?: invalidResponse() }
+
+private fun JSONArray.seriesItems(): List<KomgaSeries> = objects().filterNot { it.optBoolean("deleted") }.map { it.toSeries() }
 
 private fun JSONObject.pageContent(page: Int): JSONArray {
     if (!isNull("number") && optInt("number", -1) != page) invalidResponse()
