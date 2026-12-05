@@ -8,16 +8,28 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.util.Log
 import android.util.LruCache
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.waitForUpOrCancellation
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsDraggedAsState
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
@@ -31,6 +43,8 @@ import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.systemBarsIgnoringVisibility
+import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
@@ -52,6 +66,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
@@ -74,9 +89,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -85,10 +103,14 @@ import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.LocalWindowInfo
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.hideFromAccessibility
 import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.semantics.text
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.LayoutDirection
@@ -117,8 +139,10 @@ private object ReaderStyle {
     val canvas = Color(0xFF1F1C1F)
     val ink = Color(0xFFFAF1ED)
     val secondaryInk = ink.copy(alpha = 0.76f)
-    val separator = ink.copy(alpha = 0.15f)
+    val separator = ink.copy(alpha = 0.09f)
     val timeline = ink.copy(alpha = 0.28f)
+    val headerShade = Brush.verticalGradient(listOf(canvas.copy(alpha = 0.97f), canvas.copy(alpha = 0.81f)))
+    val footerShade = Brush.verticalGradient(listOf(canvas.copy(alpha = 0.81f), canvas.copy(alpha = 0.97f)))
     val padding = 16.dp
     val smallPadding = 8.dp
     val compactPadding = 4.dp
@@ -286,8 +310,21 @@ private fun ReaderContent(
             }
         }
 
-        if (showControls) {
-            ReaderHeader(title, chapter, onBack, onSettings, Modifier.align(Alignment.TopCenter))
+        val chromeSemantics = if (showControls) Modifier else Modifier.clearAndSetSemantics { hideFromAccessibility() }
+        AnimatedVisibility(
+            visible = showControls,
+            modifier = Modifier.align(Alignment.TopCenter).then(chromeSemantics),
+            enter = fadeIn(PocketMotion.reveal()),
+            exit = fadeOut(PocketMotion.reveal()),
+        ) {
+            ReaderHeader(title, chapter, onBack, onSettings, interactive = showControls)
+        }
+        AnimatedVisibility(
+            visible = showControls,
+            modifier = Modifier.align(Alignment.BottomCenter).then(chromeSemantics),
+            enter = fadeIn(PocketMotion.reveal()),
+            exit = fadeOut(PocketMotion.reveal()),
+        ) {
             val completeLastPage = onCompleted?.takeIf {
                 position?.lastPageVisible == true && displayed != null &&
                     lastReportedPage == displayed && !completionRequested
@@ -299,7 +336,7 @@ private fun ReaderContent(
                 previous = position?.previous,
                 next = position?.next,
                 onPageSelected = goToPage,
-                modifier = Modifier.align(Alignment.BottomCenter),
+                interactive = showControls,
                 onComplete = completeLastPage?.let { markRead ->
                     {
                         completionRequested = true
@@ -679,24 +716,28 @@ private fun ReaderArtwork(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ReaderHeader(
     title: String,
     chapter: String,
     onBack: () -> Unit,
     onSettings: (() -> Unit)?,
-    modifier: Modifier,
+    interactive: Boolean,
 ) {
-    Surface(modifier.fillMaxWidth(), color = ReaderStyle.canvas, contentColor = ReaderStyle.ink) {
-        Column {
+    Surface(Modifier.fillMaxWidth(), color = Color.Transparent, contentColor = ReaderStyle.ink) {
+        Column(Modifier.background(ReaderStyle.headerShade)) {
             Row(
                 Modifier.fillMaxWidth()
-                    .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
+                    .windowInsetsPadding(
+                        WindowInsets.safeDrawing.union(WindowInsets.systemBarsIgnoringVisibility)
+                            .only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal),
+                    )
                     .padding(horizontal = ReaderStyle.smallPadding)
                     .heightIn(min = PocketMetrics.touch),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                IconButton(onClick = onBack) {
+                ReaderToolbarButton(onClick = onBack, interactive = interactive) {
                     Icon(Icons.AutoMirrored.Filled.KeyboardArrowLeft, contentDescription = "退出阅读")
                 }
                 Column(
@@ -713,7 +754,7 @@ private fun ReaderHeader(
                     )
                 }
                 if (onSettings != null) {
-                    IconButton(onClick = onSettings) {
+                    ReaderToolbarButton(onClick = onSettings, interactive = interactive) {
                         Icon(Icons.Filled.Tune, contentDescription = "阅读设置", modifier = Modifier.size(21.dp))
                     }
                 }
@@ -723,7 +764,20 @@ private fun ReaderHeader(
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun ReaderToolbarButton(onClick: () -> Unit, interactive: Boolean, content: @Composable () -> Unit) {
+    val interactions = remember { MutableInteractionSource() }
+    IconButton(
+        onClick = onClick,
+        enabled = interactive,
+        modifier = Modifier.pocketPress(interactions, scale = 0.95f),
+        colors = IconButtonDefaults.iconButtonColors(disabledContentColor = ReaderStyle.ink),
+        interactionSource = interactions,
+        content = content,
+    )
+}
+
+@OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3Api::class)
 @Composable
 private fun ReaderFooter(
     page: Int,
@@ -732,18 +786,34 @@ private fun ReaderFooter(
     previous: Int?,
     next: Int?,
     onPageSelected: (Int) -> Unit,
-    modifier: Modifier,
+    interactive: Boolean,
     onComplete: (() -> Unit)?,
 ) {
     var previewPage by remember { mutableStateOf<Float?>(null) }
     val shownPage = previewPage?.roundToInt() ?: page
+    val progress = previewPage ?: page.toFloat()
+    val lastPage = (pageCount - 1).coerceAtLeast(1).toFloat()
+    val sliderInteractions = remember { MutableInteractionSource() }
+    val pressed by sliderInteractions.collectIsPressedAsState()
+    val dragged by sliderInteractions.collectIsDraggedAsState()
+    val thumbScale by animateFloatAsState(
+        targetValue = if (pressed || dragged) 1.25f else 1f,
+        animationSpec = PocketMotion.selection(),
+        label = "Reader progress thumb",
+    )
+    LaunchedEffect(interactive) {
+        if (!interactive) previewPage = null
+    }
 
-    Surface(modifier = modifier.fillMaxWidth(), color = ReaderStyle.canvas, contentColor = ReaderStyle.ink) {
-        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+    Surface(Modifier.fillMaxWidth(), color = Color.Transparent, contentColor = ReaderStyle.ink) {
+        Column(Modifier.background(ReaderStyle.footerShade), horizontalAlignment = Alignment.CenterHorizontally) {
             HorizontalDivider(color = ReaderStyle.separator)
             Column(
                 modifier = Modifier.fillMaxWidth()
-                    .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal))
+                    .windowInsetsPadding(
+                        WindowInsets.safeDrawing.union(WindowInsets.systemBarsIgnoringVisibility)
+                            .only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal),
+                    )
                     .padding(horizontal = ReaderStyle.padding, vertical = ReaderStyle.compactPadding),
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
@@ -754,47 +824,67 @@ private fun ReaderFooter(
                         ReaderPageAction(
                             label = if (rightToLeft) "下一页" else "上一页",
                             pointsLeft = true,
-                            enabled = leftTarget != null,
+                            available = leftTarget != null,
+                            interactive = interactive,
                             onClick = { leftTarget?.let(onPageSelected) },
                         )
                         Column(Modifier.weight(1f).padding(horizontal = ReaderStyle.compactPadding),
                             horizontalAlignment = Alignment.CenterHorizontally) {
-                            Text(
-                                "${shownPage + 1} / $pageCount",
-                                style = MaterialTheme.typography.titleMedium,
-                                fontWeight = FontWeight.SemiBold,
-                            )
+                            ReaderPageCounter(shownPage + 1, pageCount, previewPage != null)
                             Slider(
-                                value = previewPage ?: page.toFloat(),
-                                valueRange = 0f..(pageCount - 1).coerceAtLeast(1).toFloat(),
+                                value = progress,
+                                valueRange = 0f..lastPage,
                                 onValueChange = { previewPage = it },
                                 onValueChangeFinished = {
                                     previewPage?.roundToInt()?.let(onPageSelected)
                                     previewPage = null
                                 },
-                                enabled = pageCount > 1,
+                                enabled = interactive && pageCount > 1,
+                                interactionSource = sliderInteractions,
                                 modifier = Modifier.fillMaxWidth().semantics {
                                     contentDescription = "阅读进度"
                                     stateDescription = "第 ${shownPage + 1} 页，共 $pageCount 页"
                                 },
                                 thumb = {
-                                    Box(Modifier.size(13.dp).background(ReaderStyle.ink, CircleShape))
+                                    Box(
+                                        Modifier.size(13.dp)
+                                            .graphicsLayer {
+                                                scaleX = thumbScale
+                                                scaleY = thumbScale
+                                            }
+                                            .background(ReaderStyle.ink, CircleShape),
+                                    )
                                 },
                                 track = {
-                                    Box(Modifier.fillMaxWidth().height(3.dp).background(ReaderStyle.timeline, CircleShape))
+                                    Box(
+                                        Modifier.fillMaxWidth().height(4.dp).background(ReaderStyle.timeline, CircleShape),
+                                    ) {
+                                        Box(
+                                            Modifier.fillMaxWidth(progress.coerceIn(0f, lastPage) / lastPage)
+                                                .fillMaxHeight()
+                                                .background(ReaderStyle.ink, CircleShape),
+                                        )
+                                    }
                                 },
                             )
                         }
                         ReaderPageAction(
                             label = if (rightToLeft) "上一页" else "下一页",
                             pointsLeft = false,
-                            enabled = rightTarget != null,
+                            available = rightTarget != null,
+                            interactive = interactive,
                             onClick = { rightTarget?.let(onPageSelected) },
                         )
                     }
                 }
                 if (onComplete != null) {
-                    TextButton(onClick = onComplete) { Text("标为已读", color = ReaderStyle.ink) }
+                    val interactions = remember { MutableInteractionSource() }
+                    TextButton(
+                        onClick = onComplete,
+                        enabled = interactive,
+                        modifier = Modifier.pocketPress(interactions, scale = 0.95f),
+                        interactionSource = interactions,
+                    ) { Text("标为已读", color = ReaderStyle.ink) }
                 }
             }
         }
@@ -802,11 +892,52 @@ private fun ReaderFooter(
 }
 
 @Composable
-private fun ReaderPageAction(label: String, pointsLeft: Boolean, enabled: Boolean, onClick: () -> Unit) {
-    TextButton(onClick = onClick, enabled = enabled,
-        modifier = Modifier.widthIn(min = PocketMetrics.touch).heightIn(min = PocketMetrics.touch),
+private fun ReaderPageCounter(number: Int, pageCount: Int, previewing: Boolean) {
+    val style = MaterialTheme.typography.titleMedium.copy(
+        fontWeight = FontWeight.SemiBold,
+        fontFeatureSettings = "tnum",
+    )
+    Row(
+        modifier = Modifier.clearAndSetSemantics { text = AnnotatedString("$number / $pageCount") },
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (previewing) {
+            Text(number.toString(), style = style)
+        } else {
+            AnimatedContent(
+                targetState = number,
+                modifier = Modifier.clipToBounds(),
+                label = "Reader page number",
+                transitionSpec = {
+                    val direction = if (targetState > initialState) 1 else -1
+                    ((fadeIn(PocketMotion.selection()) +
+                        slideInVertically(PocketMotion.selection()) { direction * it / 3 }) togetherWith
+                        (fadeOut(PocketMotion.selection()) +
+                            slideOutVertically(PocketMotion.selection()) { -direction * it / 3 })).using(null)
+                },
+            ) { pageNumber ->
+                Text(pageNumber.toString(), style = style)
+            }
+        }
+        Text(" / $pageCount", style = style)
+    }
+}
+
+@Composable
+private fun ReaderPageAction(
+    label: String,
+    pointsLeft: Boolean,
+    available: Boolean,
+    interactive: Boolean,
+    onClick: () -> Unit,
+) {
+    val interactions = remember { MutableInteractionSource() }
+    TextButton(onClick = onClick, enabled = available && interactive,
+        modifier = Modifier.widthIn(min = PocketMetrics.touch).heightIn(min = PocketMetrics.touch)
+            .pocketPress(interactions, scale = 0.95f),
+        interactionSource = interactions,
         contentPadding = PaddingValues(ReaderStyle.compactPadding)) {
-        val tint = if (enabled) ReaderStyle.ink else ReaderStyle.secondaryInk.copy(alpha = 0.40f)
+        val tint = if (available) ReaderStyle.ink else ReaderStyle.secondaryInk.copy(alpha = 0.40f)
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
             Icon(
                 if (pointsLeft) Icons.AutoMirrored.Filled.KeyboardArrowLeft else Icons.AutoMirrored.Filled.KeyboardArrowRight,

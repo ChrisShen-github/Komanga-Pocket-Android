@@ -1,7 +1,17 @@
 package com.chrisshen.komangapocket.android
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedContentTransitionScope
+import androidx.compose.animation.SizeTransform
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
@@ -91,19 +101,30 @@ internal fun CatalogToolButtons(
 @Composable
 private fun CatalogTool(label: String, icon: ImageVector, active: Boolean, onClick: () -> Unit) {
     val colors = MaterialTheme.colorScheme
+    val interactions = remember { MutableInteractionSource() }
+    val background by animateColorAsState(
+        if (active) colors.primaryContainer else colors.surface, PocketMotion.reveal(), label = "Catalog tool fill",
+    )
+    val ink by animateColorAsState(
+        if (active) colors.primary else colors.onSurface, PocketMotion.reveal(), label = "Catalog tool ink",
+    )
+    val outline by animateColorAsState(
+        if (active) colors.primaryContainer else colors.outlineVariant, PocketMotion.reveal(), label = "Catalog tool outline",
+    )
     OutlinedButton(
         onClick = onClick,
-        modifier = Modifier.heightIn(min = PocketMetrics.touch),
+        modifier = Modifier.heightIn(min = PocketMetrics.touch).pocketPress(interactions),
+        interactionSource = interactions,
         shape = RoundedCornerShape(14.dp),
         colors = ButtonDefaults.outlinedButtonColors(
-            containerColor = if (active) colors.primaryContainer else colors.surface,
-            contentColor = if (active) colors.primary else colors.onSurface,
+            containerColor = background,
+            contentColor = ink,
         ),
-        border = androidx.compose.foundation.BorderStroke(PocketMetrics.hairline,
-            if (active) colors.primaryContainer else colors.outlineVariant),
+        border = androidx.compose.foundation.BorderStroke(PocketMetrics.hairline, outline),
         contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = PocketMetrics.sm),
     ) {
-        Row(horizontalArrangement = Arrangement.spacedBy(PocketMetrics.xs),
+        Row(Modifier.animateContentSize(animationSpec = PocketMotion.layout()),
+            horizontalArrangement = Arrangement.spacedBy(PocketMetrics.xs),
             verticalAlignment = Alignment.CenterVertically) {
             Icon(icon, contentDescription = null, Modifier.size(PocketMetrics.md))
             Text(label, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
@@ -136,10 +157,13 @@ internal fun AppliedCatalogFilters(
 @Composable
 private fun CatalogRemoveChip(title: String, onClick: () -> Unit) {
     val colors = MaterialTheme.colorScheme
+    val interactions = remember { MutableInteractionSource() }
     FilterChip(
         selected = true,
         onClick = onClick,
-        modifier = Modifier.semantics { contentDescription = "清除筛选：$title" }.heightIn(min = PocketMetrics.touch),
+        modifier = Modifier.semantics { contentDescription = "清除筛选：$title" }.heightIn(min = PocketMetrics.touch)
+            .pocketPress(interactions),
+        interactionSource = interactions,
         label = { Text(title, maxLines = 1, overflow = TextOverflow.Ellipsis) },
         trailingIcon = { Icon(Icons.Filled.Close, contentDescription = null, Modifier.size(PocketMetrics.md)) },
         shape = RoundedCornerShape(9.dp),
@@ -164,6 +188,7 @@ internal fun CatalogFilterSheet(
     var draft by rememberSaveable(stateSaver = CatalogFilters.Saver) { mutableStateOf(current) }
     var destination by rememberSaveable { mutableStateOf<CatalogSecondary?>(null) }
     val sheet = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val filterScroll = rememberScrollState()
     val all = (index as? PocketLoad.Ready)?.value
     val authors = remember(all) { all.orEmpty().flatMap(KomgaSeries::authors).distinct().sortedWith(Collator.getInstance()) }
     val tags = remember(all) { all.orEmpty().flatMap(KomgaSeries::tags).distinct().sortedWith(Collator.getInstance()) }
@@ -182,89 +207,103 @@ internal fun CatalogFilterSheet(
         properties = ModalBottomSheetProperties(shouldDismissOnBackPress = destination == null),
     ) {
         BackHandler(destination != null) { destination = null }
-        val secondary = destination
-        if (secondary != null) {
-            val options = when (secondary) {
-                CatalogSecondary.Author -> authors.map { it to it }
-                CatalogSecondary.Tag -> tags.map { it to it }
-                CatalogSecondary.Folder -> folders.map { it.id to it.name }
-            }
-            val selection = when (secondary) {
-                CatalogSecondary.Author -> draft.author
-                CatalogSecondary.Tag -> draft.tag
-                CatalogSecondary.Folder -> draft.folderId
-            }
-            CatalogFilterOptionPage(secondary, options, selection, onBack = { destination = null }) { value ->
-                draft = when (secondary) {
-                    CatalogSecondary.Author -> draft.copy(author = value)
-                    CatalogSecondary.Tag -> draft.copy(tag = value)
-                    CatalogSecondary.Folder -> draft.copy(folderId = value)
+        AnimatedContent(
+            targetState = destination,
+            transitionSpec = {
+                val direction = if (targetState == null) {
+                    AnimatedContentTransitionScope.SlideDirection.End
+                } else {
+                    AnimatedContentTransitionScope.SlideDirection.Start
                 }
-                destination = null
-            }
-        } else {
-            Column(Modifier.fillMaxWidth().fillMaxHeight(.56f)) {
-                CatalogSheetHeading("筛选漫画", "已选 ${draft.count} 项", onDismiss)
-                HorizontalDivider(color = colors.outlineVariant)
-                Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(
-                    horizontal = PocketMetrics.gutter, vertical = PocketMetrics.md,
-                ), verticalArrangement = Arrangement.spacedBy(PocketMetrics.md)) {
-                    CatalogFilterGroup("漫画库") {
-                        CatalogFilterChip("全部漫画库", draft.libraryId == null) {
-                            draft = draft.copy(libraryId = null)
-                        }
-                        libraries.forEach { library ->
-                            CatalogFilterChip(library.name, draft.libraryId == library.id) {
-                                draft = draft.copy(libraryId = library.id)
-                            }
-                        }
+                (slideIntoContainer(direction, PocketMotion.layout()) + fadeIn(PocketMotion.reveal()))
+                    .togetherWith(slideOutOfContainer(direction, PocketMotion.layout()) + fadeOut(PocketMotion.reveal()))
+                    .using(SizeTransform { _, _ -> PocketMotion.layout() })
+            },
+            label = "Catalog filter page",
+        ) { secondary ->
+            if (secondary != null) {
+                val options = when (secondary) {
+                    CatalogSecondary.Author -> authors.map { it to it }
+                    CatalogSecondary.Tag -> tags.map { it to it }
+                    CatalogSecondary.Folder -> folders.map { it.id to it.name }
+                }
+                val selection = when (secondary) {
+                    CatalogSecondary.Author -> draft.author
+                    CatalogSecondary.Tag -> draft.tag
+                    CatalogSecondary.Folder -> draft.folderId
+                }
+                CatalogFilterOptionPage(secondary, options, selection, onBack = { destination = null }) { value ->
+                    draft = when (secondary) {
+                        CatalogSecondary.Author -> draft.copy(author = value)
+                        CatalogSecondary.Tag -> draft.copy(tag = value)
+                        CatalogSecondary.Folder -> draft.copy(folderId = value)
                     }
-                    CatalogFilterGroup("阅读状态") {
-                        CatalogFilterChip("全部状态", draft.readingStatus == null) {
-                            draft = draft.copy(readingStatus = null)
-                        }
-                        CatalogReadingStatus.entries.forEach { status ->
-                            CatalogFilterChip(status.label, draft.readingStatus == status) {
-                                draft = draft.copy(readingStatus = status)
+                    destination = null
+                }
+            } else {
+                Column(Modifier.fillMaxWidth().fillMaxHeight(.56f)) {
+                    CatalogSheetHeading("筛选漫画", "已选 ${draft.count} 项", onDismiss)
+                    HorizontalDivider(color = colors.outlineVariant)
+                    Column(Modifier.weight(1f).verticalScroll(filterScroll).padding(
+                        horizontal = PocketMetrics.gutter, vertical = PocketMetrics.md,
+                    ), verticalArrangement = Arrangement.spacedBy(PocketMetrics.md)) {
+                        CatalogFilterGroup("漫画库") {
+                            CatalogFilterChip("全部漫画库", draft.libraryId == null) {
+                                draft = draft.copy(libraryId = null)
                             }
-                        }
-                    }
-                    if (authors.isNotEmpty() || tags.isNotEmpty() || folders.isNotEmpty()) {
-                        Surface(
-                            shape = RoundedCornerShape(14.dp),
-                            color = colors.surfaceVariant,
-                            border = androidx.compose.foundation.BorderStroke(PocketMetrics.hairline, colors.outlineVariant),
-                        ) {
-                            Column {
-                                if (authors.isNotEmpty()) CatalogSecondaryRow(CatalogSecondary.Author,
-                                    draft.author) { destination = CatalogSecondary.Author }
-                                if (tags.isNotEmpty()) {
-                                    if (authors.isNotEmpty()) CatalogSecondaryDivider()
-                                    CatalogSecondaryRow(CatalogSecondary.Tag, draft.tag) { destination = CatalogSecondary.Tag }
+                            libraries.forEach { library ->
+                                CatalogFilterChip(library.name, draft.libraryId == library.id) {
+                                    draft = draft.copy(libraryId = library.id)
                                 }
-                                if (folders.isNotEmpty()) {
-                                    if (authors.isNotEmpty() || tags.isNotEmpty()) CatalogSecondaryDivider()
-                                    CatalogSecondaryRow(CatalogSecondary.Folder,
-                                        folders.firstOrNull { it.id == draft.folderId }?.name) {
-                                        destination = CatalogSecondary.Folder
+                            }
+                        }
+                        CatalogFilterGroup("阅读状态") {
+                            CatalogFilterChip("全部状态", draft.readingStatus == null) {
+                                draft = draft.copy(readingStatus = null)
+                            }
+                            CatalogReadingStatus.entries.forEach { status ->
+                                CatalogFilterChip(status.label, draft.readingStatus == status) {
+                                    draft = draft.copy(readingStatus = status)
+                                }
+                            }
+                        }
+                        if (authors.isNotEmpty() || tags.isNotEmpty() || folders.isNotEmpty()) {
+                            Surface(
+                                shape = RoundedCornerShape(14.dp),
+                                color = colors.surfaceVariant,
+                                border = androidx.compose.foundation.BorderStroke(PocketMetrics.hairline, colors.outlineVariant),
+                            ) {
+                                Column {
+                                    if (authors.isNotEmpty()) CatalogSecondaryRow(CatalogSecondary.Author,
+                                        draft.author) { destination = CatalogSecondary.Author }
+                                    if (tags.isNotEmpty()) {
+                                        if (authors.isNotEmpty()) CatalogSecondaryDivider()
+                                        CatalogSecondaryRow(CatalogSecondary.Tag, draft.tag) { destination = CatalogSecondary.Tag }
+                                    }
+                                    if (folders.isNotEmpty()) {
+                                        if (authors.isNotEmpty() || tags.isNotEmpty()) CatalogSecondaryDivider()
+                                        CatalogSecondaryRow(CatalogSecondary.Folder,
+                                            folders.firstOrNull { it.id == draft.folderId }?.name) {
+                                            destination = CatalogSecondary.Folder
+                                        }
                                     }
                                 }
                             }
                         }
+                        when (index) {
+                            is PocketLoad.Failed -> PocketRetry(index.message, onRetry)
+                            PocketLoad.Loading -> PocketLoading("正在加载作者和标签")
+                            else -> Unit
+                        }
                     }
-                    when (index) {
-                        is PocketLoad.Failed -> PocketRetry(index.message, onRetry)
-                        PocketLoad.Loading -> PocketLoading("正在加载作者和标签")
-                        else -> Unit
+                    HorizontalDivider(color = colors.outlineVariant)
+                    Row(Modifier.fillMaxWidth().padding(horizontal = PocketMetrics.gutter, vertical = PocketMetrics.xs),
+                        horizontalArrangement = Arrangement.spacedBy(PocketMetrics.sm),
+                        verticalAlignment = Alignment.CenterVertically) {
+                        TextButton(onClick = { draft = CatalogFilters() }, enabled = draft.count > 0) { Text("重置") }
+                        Button(onClick = { onApply(draft) }, shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier.weight(1f).heightIn(min = PocketMetrics.touch)) { Text("显示结果") }
                     }
-                }
-                HorizontalDivider(color = colors.outlineVariant)
-                Row(Modifier.fillMaxWidth().padding(horizontal = PocketMetrics.gutter, vertical = PocketMetrics.xs),
-                    horizontalArrangement = Arrangement.spacedBy(PocketMetrics.sm),
-                    verticalAlignment = Alignment.CenterVertically) {
-                    TextButton(onClick = { draft = CatalogFilters() }, enabled = draft.count > 0) { Text("重置") }
-                    Button(onClick = { onApply(draft) }, shape = RoundedCornerShape(14.dp),
-                        modifier = Modifier.weight(1f).heightIn(min = PocketMetrics.touch)) { Text("显示结果") }
                 }
             }
         }
@@ -319,18 +358,26 @@ private fun CatalogFilterGroup(title: String, content: @Composable () -> Unit) {
 @Composable
 private fun CatalogFilterChip(title: String, selected: Boolean, onClick: () -> Unit) {
     val colors = MaterialTheme.colorScheme
+    val interactions = remember { MutableInteractionSource() }
+    val background by animateColorAsState(if (selected) colors.primaryContainer else colors.surfaceVariant,
+        PocketMotion.reveal(), label = "Filter chip fill")
+    val ink by animateColorAsState(if (selected) colors.primary else colors.onSurface,
+        PocketMotion.reveal(), label = "Filter chip ink")
     FilterChip(
         selected = selected, onClick = onClick,
-        modifier = Modifier.heightIn(min = PocketMetrics.touch),
+        modifier = Modifier.heightIn(min = PocketMetrics.touch).pocketPress(interactions)
+            .animateContentSize(animationSpec = PocketMotion.reveal()),
+        interactionSource = interactions,
         label = { Text(title, maxLines = 2, overflow = TextOverflow.Ellipsis) },
         leadingIcon = if (selected) ({
             Icon(Icons.Filled.Check, contentDescription = null, Modifier.size(PocketMetrics.md))
         }) else null,
         colors = FilterChipDefaults.filterChipColors(
-            containerColor = colors.surfaceVariant,
-            selectedContainerColor = colors.primaryContainer,
-            selectedLabelColor = colors.primary,
-            selectedLeadingIconColor = colors.primary,
+            containerColor = background,
+            selectedContainerColor = background,
+            labelColor = ink,
+            selectedLabelColor = ink,
+            selectedLeadingIconColor = ink,
         ),
         shape = RoundedCornerShape(9.dp), border = null,
     )
@@ -339,8 +386,11 @@ private fun CatalogFilterChip(title: String, selected: Boolean, onClick: () -> U
 @Composable
 private fun CatalogSecondaryRow(kind: CatalogSecondary, current: String?, onClick: () -> Unit) {
     val colors = MaterialTheme.colorScheme
+    val interactions = remember { MutableInteractionSource() }
     Row(Modifier.fillMaxWidth().heightIn(min = PocketMetrics.touch)
-        .selectable(selected = current != null, onClick = onClick, role = Role.Button)
+        .pocketPress(interactions, scale = 0.99f)
+        .selectable(selected = current != null, interactionSource = interactions, indication = LocalIndication.current,
+            onClick = onClick, role = Role.Button)
         .padding(horizontal = PocketMetrics.sm, vertical = PocketMetrics.xs),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(PocketMetrics.xs)) {
         Text(kind.title, style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(.45f))
@@ -374,9 +424,12 @@ internal fun <T> CatalogChoiceSheet(
 @Composable
 private fun CatalogOption(label: String, selected: Boolean, onClick: () -> Unit) {
     val colors = MaterialTheme.colorScheme
-    Row(Modifier.fillMaxWidth().heightIn(min = PocketMetrics.touch).clip(RoundedCornerShape(14.dp))
+    val interactions = remember { MutableInteractionSource() }
+    Row(Modifier.fillMaxWidth().heightIn(min = PocketMetrics.touch).pocketPress(interactions, scale = 0.99f)
+        .clip(RoundedCornerShape(14.dp))
         .background(if (selected) colors.surfaceVariant else colors.surface)
-        .selectable(selected, onClick = onClick, role = Role.RadioButton)
+        .selectable(selected, interactionSource = interactions, indication = LocalIndication.current,
+            onClick = onClick, role = Role.RadioButton)
         .padding(horizontal = PocketMetrics.sm, vertical = PocketMetrics.xs),
         verticalAlignment = Alignment.CenterVertically) {
         Text(label, color = if (selected) colors.primary else colors.onSurface,

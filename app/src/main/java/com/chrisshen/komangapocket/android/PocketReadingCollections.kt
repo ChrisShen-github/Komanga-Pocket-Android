@@ -22,8 +22,6 @@ import androidx.compose.material.icons.filled.CreateNewFolder
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.MoreHoriz
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -197,11 +195,11 @@ private fun DownloadRow(
                 }
                 Box {
                     TextButton(onClick = { more = true }) { Text("更多") }
-                    DropdownMenu(expanded = more, onDismissRequest = { more = false }) {
-                        DropdownMenuItem(text = { Text("删除下载", color = color.error) }, onClick = {
+                    PocketActionMenu(expanded = more, onDismissRequest = { more = false }) {
+                        PocketActionMenuItem("删除下载", destructive = true) {
                             more = false
                             onRemove()
-                        })
+                        }
                     }
                 }
             }
@@ -319,12 +317,15 @@ private fun FavoriteFolderRow(
             }
             if (subject == null) Box {
                 IconButton(onClick = { menu = true }) { Icon(Icons.Filled.MoreHoriz, "收藏夹操作") }
-                DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-                    DropdownMenuItem(text = { Text("重命名") }, onClick = { menu = false; onRename() })
-                    DropdownMenuItem(text = { Text("删除收藏夹", color = color.error) }, onClick = {
+                PocketActionMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                    PocketActionMenuItem("重命名") {
+                        menu = false
+                        onRename()
+                    }
+                    PocketActionMenuItem("删除收藏夹", destructive = true) {
                         menu = false
                         onRemove()
-                    })
+                    }
                 }
             }
         }

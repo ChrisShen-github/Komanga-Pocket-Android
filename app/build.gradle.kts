@@ -13,8 +13,8 @@ android {
         applicationId = "com.chrisshen.komangapocket.android"
         minSdk = 26
         targetSdk = 36
-        versionCode = 5
-        versionName = "0.1.4-preview"
+        versionCode = 6
+        versionName = "0.1.5-preview"
     }
 
     buildFeatures {

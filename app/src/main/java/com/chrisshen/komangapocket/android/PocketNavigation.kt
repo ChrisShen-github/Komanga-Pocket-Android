@@ -1,8 +1,11 @@
 package com.chrisshen.komangapocket.android
 
 import androidx.annotation.DrawableRes
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.background
+import androidx.compose.foundation.LocalIndication
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -25,12 +28,19 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 
 internal enum class PocketTab(val label: String, @get:DrawableRes val icon: Int) {
@@ -42,6 +52,9 @@ internal enum class PocketTab(val label: String, @get:DrawableRes val icon: Int)
 @Composable
 internal fun PocketFloatingNavigation(selected: PocketTab, onSelect: (PocketTab) -> Unit) {
     val colors = MaterialTheme.colorScheme
+    val tabs = PocketTab.entries
+    val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
+    val selection by animateFloatAsState(selected.ordinal.toFloat(), PocketMotion.layout(), label = "Tab capsule")
     Box(
         modifier = Modifier.fillMaxWidth()
             .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom))
@@ -56,15 +69,28 @@ internal fun PocketFloatingNavigation(selected: PocketTab, onSelect: (PocketTab)
             tonalElevation = 0.dp,
             shadowElevation = PocketMetrics.floatingNavShadow,
         ) {
-            Row(Modifier.selectableGroup().padding(PocketMetrics.xxs)) {
-                PocketTab.entries.forEach { tab ->
+            Row(Modifier.selectableGroup().padding(PocketMetrics.xxs).drawBehind {
+                val width = size.width / tabs.size
+                val position = if (isRtl) tabs.lastIndex - selection else selection
+                drawRoundRect(
+                    color = colors.onSurface.copy(alpha = 0.08f),
+                    topLeft = Offset(width * position, 0f),
+                    size = Size(width, size.height),
+                    cornerRadius = CornerRadius(minOf(width, size.height) / 2f),
+                )
+            }) {
+                tabs.forEach { tab ->
                     val isSelected = selected == tab
-                    val ink = if (isSelected) colors.primary else colors.onSurface
-                    val background = if (isSelected) colors.onSurface.copy(alpha = 0.08f) else Color.Transparent
+                    val ink by animateColorAsState(
+                        if (isSelected) colors.primary else colors.onSurface,
+                        PocketMotion.selection(), label = "Tab ink",
+                    )
+                    val interaction = remember { MutableInteractionSource() }
                     Column(
                         modifier = Modifier.weight(1f).heightIn(min = PocketMetrics.floatingNavTabHeight)
-                            .clip(CircleShape).background(background)
-                            .selectable(selected = isSelected, role = Role.Tab, onClick = { onSelect(tab) })
+                            .pocketPress(interaction).clip(CircleShape)
+                            .selectable(selected = isSelected, role = Role.Tab, interactionSource = interaction,
+                                indication = LocalIndication.current, onClick = { onSelect(tab) })
                             .padding(horizontal = PocketMetrics.xxs, vertical = PocketMetrics.xxs),
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(PocketMetrics.xxs, Alignment.CenterVertically),

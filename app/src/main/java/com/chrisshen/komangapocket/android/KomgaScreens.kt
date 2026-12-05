@@ -2,6 +2,7 @@ package com.chrisshen.komangapocket.android
 
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.border
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.aspectRatio
@@ -21,6 +22,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -66,13 +68,15 @@ internal fun PocketWelcome(scrollClearance: Dp, model: PocketModel?, onConnect: 
                     Text("尚未连接漫画库", style = MaterialTheme.typography.titleLarge,
                         textAlign = TextAlign.Center, modifier = Modifier.semantics { heading() })
                     model?.connectionError?.let { Text(it, color = colors.error, textAlign = TextAlign.Center) }
+                    val primaryInteraction = remember { MutableInteractionSource() }
+                    val primaryModifier = Modifier.heightIn(min = PocketMetrics.touch).pocketPress(primaryInteraction, 0.98f)
                     if (model?.savedServer != null) {
                         Button(onClick = model::reconnect, shape = RoundedCornerShape(10.dp),
-                            modifier = Modifier.heightIn(min = PocketMetrics.touch)) { Text("重新连接") }
+                            modifier = primaryModifier, interactionSource = primaryInteraction) { Text("重新连接") }
                         TextButton(onClick = onConnect) { Text("编辑服务器") }
                     } else {
                         Button(onClick = onConnect, shape = RoundedCornerShape(10.dp),
-                            modifier = Modifier.heightIn(min = PocketMetrics.touch)) {
+                            modifier = primaryModifier, interactionSource = primaryInteraction) {
                             Text("添加 Komga 服务器", style = MaterialTheme.typography.titleMedium,
                                 textAlign = TextAlign.Center)
                         }

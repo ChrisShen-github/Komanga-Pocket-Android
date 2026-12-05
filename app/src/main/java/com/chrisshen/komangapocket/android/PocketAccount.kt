@@ -27,14 +27,13 @@ import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.MoreHoriz
 import androidx.compose.material.icons.filled.UnfoldMore
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.ModalBottomSheetProperties
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
@@ -51,6 +50,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
@@ -233,20 +233,20 @@ private fun ServerSettings(model: PocketModel, onConnect: (String?) -> Unit) {
                     IconButton(onClick = { menuServerId = server.id }, enabled = !model.connecting) {
                         Icon(Icons.Filled.MoreHoriz, "${server.displayName}的服务器操作")
                     }
-                    DropdownMenu(expanded = menuServerId == server.id, onDismissRequest = { menuServerId = null }) {
-                        DropdownMenuItem(text = { Text("重命名") }, onClick = {
+                    PocketActionMenu(expanded = menuServerId == server.id, onDismissRequest = { menuServerId = null }) {
+                        PocketActionMenuItem("重命名") {
                             menuServerId = null
                             renameServerId = server.id
                             nickname = server.nickname
-                        })
-                        DropdownMenuItem(text = { Text("编辑连接") }, onClick = {
+                        }
+                        PocketActionMenuItem("编辑连接") {
                             menuServerId = null
                             onConnect(server.id)
-                        })
-                        DropdownMenuItem(text = { Text("移除连接", color = colors.error) }, onClick = {
+                        }
+                        PocketActionMenuItem("移除连接", destructive = true) {
                             menuServerId = null
                             removeServerId = server.id
-                        })
+                        }
                     }
                 }
             }
@@ -301,12 +301,17 @@ private fun ServerSettings(model: PocketModel, onConnect: (String?) -> Unit) {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun PocketReaderSettingsSheet(settings: PocketSettings, onDismiss: () -> Unit) {
+    val paperBackground = MaterialTheme.colorScheme.background
     ModalBottomSheet(
         onDismissRequest = onDismiss,
-        containerColor = MaterialTheme.colorScheme.background,
+        containerColor = paperBackground,
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
         sheetMaxWidth = PocketMetrics.accountMax,
         shape = RoundedCornerShape(topStart = PocketMetrics.xl, topEnd = PocketMetrics.xl),
+        properties = ModalBottomSheetProperties(
+            isAppearanceLightStatusBars = false,
+            isAppearanceLightNavigationBars = paperBackground.luminance() > 0.5f,
+        ),
     ) {
         Column(Modifier.fillMaxHeight(.94f).fillMaxWidth()) {
             AccountTitleBar("阅读设置", onDone = onDismiss)
@@ -437,16 +442,10 @@ private fun <T> AccountPicker(label: String, choice: T, options: List<T>, text: 
             Icon(Icons.Filled.UnfoldMore, null, tint = MaterialTheme.colorScheme.primary,
                 modifier = Modifier.size(PocketMetrics.md))
         }
-        DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
-            options.forEach { option ->
-                DropdownMenuItem(text = { Text(text(option)) }, leadingIcon = {
-                    Icon(Icons.Filled.Check, if (choice == option) "已选中" else null,
-                        tint = if (choice == option) MaterialTheme.colorScheme.primary else Color.Transparent)
-                }, onClick = {
-                    open = false
-                    onSelect(option)
-                })
-            }
+        PocketOptionMenu(label, open, onDismissRequest = { open = false }, choice = choice,
+            options = options, text = text) { option ->
+            open = false
+            onSelect(option)
         }
     }
 }

@@ -1,8 +1,11 @@
 package com.chrisshen.komangapocket.android
 
+import androidx.compose.animation.animateColorAsState
+
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -160,6 +163,7 @@ private fun KomgaServerForm(model: PocketModel, editingServerId: String?, modifi
     val usernameFocus = remember { FocusRequester() }
     val secretFocus = remember { FocusRequester() }
     val errorLocation = remember { BringIntoViewRequester() }
+    val submitInteraction = remember { MutableInteractionSource() }
 
     fun submit() {
         if (!ready) return
@@ -235,7 +239,8 @@ private fun KomgaServerForm(model: PocketModel, editingServerId: String?, modifi
         }
         Button(
             onClick = ::submit, enabled = ready, shape = RoundedCornerShape(14.dp),
-            modifier = Modifier.fillMaxWidth().heightIn(min = PocketMetrics.touch),
+            modifier = Modifier.fillMaxWidth().heightIn(min = PocketMetrics.touch).pocketPress(submitInteraction, 0.98f),
+            interactionSource = submitInteraction,
             colors = ButtonDefaults.buttonColors(
                 disabledContainerColor = if (busy) colors.primary else colors.surfaceVariant,
                 disabledContentColor = if (busy) colors.onPrimary else colors.quietInk,
@@ -284,15 +289,21 @@ private fun ConnectionAuthOption(
     choice: KomgaAuth, selected: Boolean, enabled: Boolean, modifier: Modifier, onClick: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
+    val background by animateColorAsState(
+        if (selected) colors.surface else Color.Transparent, PocketMotion.selection(), label = "Auth background",
+    )
+    val ink by animateColorAsState(
+        if (selected) colors.primary else colors.onSurfaceVariant, PocketMotion.selection(), label = "Auth ink",
+    )
     Box(
         modifier.heightIn(min = PocketMetrics.touch).clip(MaterialTheme.shapes.small)
-            .background(if (selected) colors.surface else Color.Transparent)
+            .background(background)
             .selectable(selected, enabled = enabled, role = Role.RadioButton, onClick = onClick)
             .padding(horizontal = PocketMetrics.xs, vertical = 6.dp),
         contentAlignment = Alignment.Center,
     ) {
         val title = if (choice == KomgaAuth.Password) "密码登录" else "API Key"
-        Text(title, color = if (selected) colors.primary else colors.onSurfaceVariant,
+        Text(title, color = ink,
             style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
             textAlign = TextAlign.Center)
     }
