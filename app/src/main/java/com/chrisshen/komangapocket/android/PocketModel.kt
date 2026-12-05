@@ -11,6 +11,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
@@ -101,6 +102,8 @@ internal class PocketModel(private val app: Application) : AndroidViewModel(app)
         private set
     var connectionError by mutableStateOf<String?>(null)
         private set
+    var completedConnectionId by mutableStateOf<String?>(null)
+        private set
     var home by mutableStateOf<PocketLoad<PocketHomeData>>(PocketLoad.Loading)
         private set
     var detail by mutableStateOf<PocketDetailData?>(null)
@@ -137,6 +140,7 @@ internal class PocketModel(private val app: Application) : AndroidViewModel(app)
 
     fun connect(credentials: KomgaCredentials) = changeServer {
         establish(credentials, expectedUser = null, save = true)
+        completedConnectionId = UUID.randomUUID().toString()
     }
 
     fun reconnect() {

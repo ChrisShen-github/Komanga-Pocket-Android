@@ -119,10 +119,12 @@ private fun PocketApp(model: PocketModel? = null) {
     var demoStart by rememberSaveable { mutableStateOf(0) }
     var demoPage by rememberSaveable { mutableStateOf(1) }
     var showingForm by rememberSaveable { mutableStateOf(false) }
+    var connectionIdAtOpen by rememberSaveable { mutableStateOf<String?>(null) }
     var searchRequest by rememberSaveable { mutableStateOf(false) }
     val stateHolder = rememberSaveableStateHolder()
     val colors = MaterialTheme.colorScheme
     val online = model?.online
+    val completedConnectionId = model?.completedConnectionId
     val demo = online == null && demoMode
     val onlineDetail = model?.detail
     val demoDetail = if (demo) DemoCatalog.series.firstOrNull { it.id == demoBookId } else null
@@ -134,14 +136,15 @@ private fun PocketApp(model: PocketModel? = null) {
     val routeScope = online?.scope ?: if (demo) "demo" else "offline"
 
     LaunchedEffect(online) {
-        if (online != null) {
-            showingForm = false
-            demoMode = false
-        }
+        if (online != null) demoMode = false
+    }
+    LaunchedEffect(completedConnectionId) {
+        if (completedConnectionId != null && completedConnectionId != connectionIdAtOpen) showingForm = false
     }
 
     fun openConnection() {
         model?.clearConnectionError()
+        connectionIdAtOpen = model?.completedConnectionId
         showingForm = true
     }
 
