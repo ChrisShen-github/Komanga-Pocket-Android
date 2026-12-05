@@ -557,6 +557,8 @@ private fun AboutSettings() {
     AccountGroup(paper = MaterialTheme.colorScheme.settingsPaper) {
         AccountRow("应用", "Komanga Pocket")
         AccountDivider()
+        AccountRow("作者", "菜菜子")
+        AccountDivider()
         AccountRow("版本", version)
         AccountDivider()
         AccountRow("漫画来源", "Komga")
