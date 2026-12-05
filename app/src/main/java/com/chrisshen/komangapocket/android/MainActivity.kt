@@ -163,10 +163,9 @@ private fun PocketApp(model: PocketModel? = null) {
         }
     }
 
-    BackHandler(showingForm || reading != null || demoChapter != null || detail != null ||
-        model?.openingReader == true || selectedTab != PocketTab.Home || demo && model != null) {
+    BackHandler(!showingForm && (reading != null || demoChapter != null || detail != null ||
+        model?.openingReader == true || selectedTab != PocketTab.Home || demo && model != null)) {
         when {
-            showingForm -> if (model?.connecting != true) showingForm = false
             reading != null -> model.closeReader()
             demoChapter != null -> demoChapterId = null
             model?.openingReader == true -> model.cancelOpeningReader()
@@ -177,10 +176,6 @@ private fun PocketApp(model: PocketModel? = null) {
     }
 
     if (model != null) PocketConnectionDialogs(model)
-    if (showingForm && model != null) {
-        KomgaServerForm(model, onBack = { showingForm = false })
-        return
-    }
 
     if (reading != null) {
         key(reading) {
@@ -281,6 +276,9 @@ private fun PocketApp(model: PocketModel? = null) {
                 }
             }
         }
+    }
+    if (showingForm && model != null) {
+        KomgaServerSheet(model, onDismiss = { showingForm = false })
     }
 }
 

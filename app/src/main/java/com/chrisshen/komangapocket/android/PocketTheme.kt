@@ -2,6 +2,7 @@ package com.chrisshen.komangapocket.android
 
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.ColorScheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Shapes
 import androidx.compose.material3.Typography
@@ -9,6 +10,7 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -90,6 +92,9 @@ internal object PocketMetrics {
     val libraryMax = 1200.dp
     val mastheadTracking = 2.8.sp
 }
+
+internal val ColorScheme.quietInk: Color
+    get() = if (background.luminance() > 0.5f) Color(0xFF71645C) else Color(0xFFAE9FA5)
 
 @Composable
 internal fun PocketTheme(content: @Composable () -> Unit) {
