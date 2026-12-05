@@ -65,8 +65,10 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
@@ -126,9 +128,10 @@ fun PocketReader(
     }
 
     val context = LocalContext.current
-    val pageCache = remember(context) {
+    val resources = LocalResources.current
+    val pageCache = remember(resources, context) {
         val debugBuild = (context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
-        ReaderPageCache(context.resources, debugBuild)
+        ReaderPageCache(resources, debugBuild)
     }
     val pager = rememberPagerState(initialPage = startPage.coerceIn(pages.indices)) { pages.size }
     val coroutineScope = rememberCoroutineScope()
@@ -229,7 +232,12 @@ private fun ReaderPage(
                     bitmap = bitmap,
                     contentDescription = "第 ${page + 1} 页",
                     contentScale = ContentScale.Fit,
-                    modifier = Modifier.fillMaxSize(),
+                    modifier = Modifier.fillMaxSize().semantics {
+                        onClick(label = controlsLabel) {
+                            onToggleControls()
+                            true
+                        }
+                    },
                 )
                 val reportDisplayed by rememberUpdatedState(onDisplayed)
                 LaunchedEffect(settled, bitmap) {
