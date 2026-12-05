@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!-- Servers are entered by the reader at runtime. HTTP must be chosen explicitly. -->
+    <base-config cleartextTrafficPermitted="true" />
+</network-security-config>

@@ -4,7 +4,6 @@ import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.pm.ApplicationInfo
-import android.content.res.Resources
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.util.Log
@@ -52,7 +51,6 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
@@ -67,6 +65,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.semantics
@@ -78,12 +77,19 @@ import androidx.compose.ui.unit.dp
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import kotlin.coroutines.coroutineContext
 import kotlin.math.roundToInt
 
 private object ReaderStyle {
@@ -111,10 +117,63 @@ fun PocketReader(
     onPageChanged: (Int) -> Unit,
     onBack: () -> Unit,
 ) {
+    val resources = LocalResources.current
+    val scope = rememberCoroutineScope()
+    val debugBuild = (LocalContext.current.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
+    val pageCache = remember(resources, pages, scope, debugBuild) {
+        ReaderPageCache(scope, debugBuild, { resources.getResourceEntryName(pages[it]) }) { page ->
+            withContext(Dispatchers.IO) {
+                val options = BitmapFactory.Options().apply { inScaled = false }
+                BitmapFactory.decodeResource(resources, pages[page], options)
+            }
+        }
+    }
+    ReaderContent(title, chapter, pages.size, startPage, pageCache, onPageChanged, onBack)
+}
+
+@Composable
+fun PocketReader(
+    title: String,
+    chapter: String,
+    pageCount: Int,
+    startPage: Int,
+    loadPage: suspend (Int) -> ByteArray,
+    onPageChanged: (Int) -> Unit,
+    onBack: () -> Unit,
+    onCompleted: (() -> Unit)? = null,
+    beforeRetry: suspend (Int) -> Unit = {},
+) {
+    val currentLoader by rememberUpdatedState(loadPage)
+    val size = LocalWindowInfo.current.containerSize
+    val decodeLongEdge by rememberUpdatedState((maxOf(size.width, size.height) * 1.25f).toInt().coerceIn(1600, 4096))
+    val scope = rememberCoroutineScope()
+    val debugBuild = (LocalContext.current.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
+    val pageCache = remember(scope, debugBuild) {
+        ReaderPageCache(scope, debugBuild, { "page ${it + 1}" }) { page ->
+            val bytes = currentLoader(page)
+            val targetEdge = decodeLongEdge
+            withContext(Dispatchers.IO) { decodeReaderPage(bytes, targetEdge) }
+        }
+    }
+    ReaderContent(title, chapter, pageCount, startPage, pageCache, onPageChanged, onBack, onCompleted, beforeRetry)
+}
+
+@Composable
+private fun ReaderContent(
+    title: String,
+    chapter: String,
+    pageCount: Int,
+    startPage: Int,
+    pageCache: ReaderPageCache,
+    onPageChanged: (Int) -> Unit,
+    onBack: () -> Unit,
+    onCompleted: (() -> Unit)? = null,
+    beforeRetry: suspend (Int) -> Unit = {},
+) {
     var showControls by remember { mutableStateOf(false) }
     ReaderSystemBars(showControls)
 
-    if (pages.isEmpty()) {
+    if (pageCount <= 0) {
         Box(
             modifier = Modifier.fillMaxSize().background(ReaderStyle.canvas),
             contentAlignment = Alignment.Center,
@@ -127,19 +186,25 @@ fun PocketReader(
         return
     }
 
-    val context = LocalContext.current
-    val resources = LocalResources.current
-    val pageCache = remember(resources, context) {
-        val debugBuild = (context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
-        ReaderPageCache(resources, debugBuild)
-    }
-    val pager = rememberPagerState(initialPage = startPage.coerceIn(pages.indices)) { pages.size }
+    val pager = rememberPagerState(initialPage = startPage.coerceIn(0 until pageCount)) { pageCount }
     val coroutineScope = rememberCoroutineScope()
     val reportPosition by rememberUpdatedState(onPageChanged)
+    val prepareRetry by rememberUpdatedState(beforeRetry)
     var lastReportedPage by remember { mutableIntStateOf(-1) }
+    var completionRequested by remember { mutableStateOf(false) }
+
+    val current = pager.currentPage
+    val prefetch = remember(pageCache) { ReaderPrefetchWindow(current) }
+    LaunchedEffect(pageCache, current, pageCount) {
+        val adjacent = prefetch.neighbors(current, pageCount)
+        pageCache.cancelExcept(adjacent + current)
+        // Let the current slot submit its visible load before starting speculative work.
+        withFrameNanos { }
+        for (page in adjacent) pageCache.load(page, speculative = true)
+    }
 
     val goToPage: (Int) -> Unit = { target ->
-        coroutineScope.launch { pager.animateScrollToPage(target.coerceIn(pages.indices)) }
+        coroutineScope.launch { pager.animateScrollToPage(target.coerceIn(0 until pageCount)) }
     }
 
     Box(Modifier.fillMaxSize().background(ReaderStyle.canvas)) {
@@ -158,15 +223,16 @@ fun PocketReader(
             ) { page ->
                 ReaderPage(
                     page = page,
-                    asset = pages[page],
                     cache = pageCache,
+                    focused = page == current,
                     settled = !pager.isScrollInProgress && pager.settledPage == page,
                     controlsVisible = showControls,
+                    beforeRetry = { prepareRetry(page) },
                     onToggleControls = { showControls = !showControls },
                     onDisplayed = {
                         if (lastReportedPage != page) {
                             lastReportedPage = page
-                            pageCache.traceSettled(pages[page])
+                            pageCache.traceSettled(page)
                             reportPosition(page)
                         }
                     },
@@ -176,11 +242,20 @@ fun PocketReader(
 
         if (showControls) {
             ReaderHeader(title, chapter, onBack, Modifier.align(Alignment.TopCenter))
+            val completeLastPage = onCompleted?.takeIf {
+                current == pageCount - 1 && lastReportedPage == current && !pager.isScrollInProgress && !completionRequested
+            }
             ReaderFooter(
-                page = pager.currentPage,
-                pageCount = pages.size,
+                page = current,
+                pageCount = pageCount,
                 onPageSelected = goToPage,
                 modifier = Modifier.align(Alignment.BottomCenter),
+                onComplete = completeLastPage?.let { markRead ->
+                    {
+                        completionRequested = true
+                        markRead()
+                    }
+                },
             )
         }
     }
@@ -189,22 +264,33 @@ fun PocketReader(
 @Composable
 private fun ReaderPage(
     page: Int,
-    asset: Int,
     cache: ReaderPageCache,
+    focused: Boolean,
     settled: Boolean,
     controlsVisible: Boolean,
+    beforeRetry: suspend () -> Unit,
     onToggleControls: () -> Unit,
     onDisplayed: () -> Unit,
 ) {
-    var retry by remember(asset) { mutableIntStateOf(0) }
-    val cached = remember(cache, asset) { cache.peek(asset) }
-    val state by produceState<ReaderPageImage>(
-        cached?.let { ReaderPageImage.Ready(it) } ?: ReaderPageImage.Loading,
-        cache, asset, retry,
-    ) {
-        if (value is ReaderPageImage.Ready) return@produceState
-        value = ReaderPageImage.Loading
-        value = cache.load(asset)?.let { ReaderPageImage.Ready(it) } ?: ReaderPageImage.Failed
+    var retry by remember(cache, page) { mutableIntStateOf(0) }
+    var preparedRetry by remember(cache, page) { mutableIntStateOf(0) }
+    var failed by remember(cache, page) { mutableStateOf(false) }
+    val image = remember(cache, page, cache.revision) { cache.peek(page) }
+    val prepareRetry by rememberUpdatedState(beforeRetry)
+    LaunchedEffect(cache, page, focused, retry, image != null) {
+        if (!focused || image != null || failed) return@LaunchedEffect
+        if (retry != preparedRetry) {
+            try {
+                prepareRetry()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                // Disk cache invalidation is best effort. The page request still gets a retry.
+            }
+            cache.allowRetry(page)
+            preparedRetry = retry
+        }
+        failed = cache.load(page, speculative = false) == null
     }
 
     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -220,14 +306,17 @@ private fun ReaderPage(
                     onClick = onToggleControls,
                 ),
         )
-        when (val image = state) {
-            ReaderPageImage.Loading -> CircularProgressIndicator(color = ReaderStyle.ink)
-            ReaderPageImage.Failed -> Column(horizontalAlignment = Alignment.CenterHorizontally) {
+        when {
+            image == null && failed -> Column(horizontalAlignment = Alignment.CenterHorizontally) {
                 Text("这一页加载失败", color = ReaderStyle.ink)
-                TextButton(onClick = { retry++ }) { Text("重试本页", color = ReaderStyle.ink) }
+                TextButton(onClick = {
+                    failed = false
+                    retry++
+                }) { Text("重试本页", color = ReaderStyle.ink) }
             }
-            is ReaderPageImage.Ready -> {
-                val bitmap = remember(image.bitmap) { image.bitmap.asImageBitmap() }
+            image == null -> CircularProgressIndicator(color = ReaderStyle.ink)
+            else -> {
+                val bitmap = remember(image) { image.asImageBitmap() }
                 Image(
                     bitmap = bitmap,
                     contentDescription = "第 ${page + 1} 页",
@@ -286,7 +375,13 @@ private fun ReaderHeader(title: String, chapter: String, onBack: () -> Unit, mod
 }
 
 @Composable
-private fun ReaderFooter(page: Int, pageCount: Int, onPageSelected: (Int) -> Unit, modifier: Modifier) {
+private fun ReaderFooter(
+    page: Int,
+    pageCount: Int,
+    onPageSelected: (Int) -> Unit,
+    modifier: Modifier,
+    onComplete: (() -> Unit)?,
+) {
     var previewPage by remember { mutableStateOf<Float?>(null) }
     val shownPage = previewPage?.roundToInt() ?: page
 
@@ -338,6 +433,9 @@ private fun ReaderFooter(page: Int, pageCount: Int, onPageSelected: (Int) -> Uni
                         enabled = page > 0,
                         onClick = { onPageSelected(page - 1) },
                     )
+                }
+                if (onComplete != null) {
+                    TextButton(onClick = onComplete) { Text("标为已读", color = ReaderStyle.ink) }
                 }
             }
         }
@@ -392,40 +490,115 @@ private tailrec fun Context.readerActivity(): Activity? = when (this) {
     else -> null
 }
 
-private sealed interface ReaderPageImage {
-    data object Loading : ReaderPageImage
-    data object Failed : ReaderPageImage
-    data class Ready(val bitmap: Bitmap) : ReaderPageImage
+private class ReaderPrefetchWindow(private var anchor: Int, private var direction: Int = 1) {
+    fun neighbors(page: Int, pageCount: Int): List<Int> {
+        if (page != anchor) direction = if (page > anchor) 1 else -1
+        anchor = page
+        return listOf(page + direction, page - direction).filter { it in 0 until pageCount }
+    }
 }
 
-/** The prototype decodes the bundled fixture off the UI thread and retains recent images for reversals. */
-private class ReaderPageCache(private val resources: Resources, private val debugBuild: Boolean) {
-    private val lock = Mutex()
-    private val images = object : LruCache<Int, Bitmap>(32 * 1024 * 1024) {
+/** Decode page images once, keep image lookups on Main, and reserve capacity for visible pages. */
+private class ReaderPageCache(
+    private val scope: CoroutineScope,
+    private val debugBuild: Boolean,
+    private val pageLabel: (Int) -> String,
+    private val decode: suspend (Int) -> Bitmap?,
+) {
+    private class Request(val speculative: Boolean) {
+        var loading = false
+        lateinit var result: Deferred<Bitmap?>
+    }
+
+    private val visibleSlots = Semaphore(2)
+    private val speculativeSlot = Semaphore(1)
+    private val requests = mutableMapOf<Int, Request>()
+    private val failedVisiblePages = mutableSetOf<Int>()
+    private val images = object : LruCache<Int, Bitmap>(48 * 1024 * 1024) {
         override fun sizeOf(key: Int, value: Bitmap) = value.allocationByteCount
     }
+    var revision by mutableIntStateOf(0)
+        private set
 
-    fun peek(asset: Int): Bitmap? = images.get(asset)
+    fun peek(page: Int): Bitmap? = images.get(page)
 
-    suspend fun load(asset: Int): Bitmap? = withContext(Dispatchers.IO) {
-        lock.withLock {
-            images.get(asset)?.let {
-                trace(asset, "memory-hit")
-                return@withLock it
-            }
-            val options = BitmapFactory.Options().apply { inScaled = false }
-            BitmapFactory.decodeResource(resources, asset, options)?.also {
-                images.put(asset, it)
-                trace(asset, "decoded")
-            }
+    suspend fun load(page: Int, speculative: Boolean): Bitmap? {
+        peek(page)?.let {
+            trace(page, "memory-hit")
+            return it
+        }
+        if (page in failedVisiblePages) return null
+        val existing = requests[page]
+        // Promote a queued prefetch when this page becomes visible. Keep an active fetch shared.
+        if (!speculative && existing?.speculative == true && !existing.loading) {
+            requests.remove(page)
+            existing.result.cancel()
+        }
+        val request = requests[page] ?: newRequest(page, speculative)
+        val image = try {
+            request.result.await()
+        } catch (cancelled: CancellationException) {
+            coroutineContext.ensureActive()
+            return null
+        }
+        if (image == null && !speculative) failedVisiblePages.add(page)
+        return image
+    }
+
+    fun allowRetry(page: Int) { failedVisiblePages.remove(page) }
+
+    fun cancelExcept(nearby: List<Int>) {
+        for (page in requests.keys.toList()) {
+            if (page !in nearby) requests.remove(page)?.result?.cancel()
         }
     }
 
-    fun traceSettled(asset: Int) = trace(asset, "settled memory=${peek(asset) != null}")
+    fun traceSettled(page: Int) = trace(page, "settled memory=${peek(page) != null}")
 
-    private fun trace(asset: Int, action: String) {
+    private fun newRequest(page: Int, speculative: Boolean): Request {
+        val request = Request(speculative)
+        request.result = scope.async(start = CoroutineStart.LAZY) {
+            try {
+                val slot = if (speculative) speculativeSlot else visibleSlots
+                slot.withPermit {
+                    request.loading = true
+                    decode(page)?.also { image ->
+                        ensureActive()
+                        images.put(page, image)
+                        revision++
+                        trace(page, "decoded")
+                    }
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                null
+            } finally {
+                if (requests[page] === request) requests.remove(page)
+            }
+        }
+        requests[page] = request
+        return request
+    }
+
+    private fun trace(page: Int, action: String) {
         if (debugBuild && Log.isLoggable(ReaderCacheTag, Log.DEBUG)) {
-            Log.d(ReaderCacheTag, "$action ${resources.getResourceEntryName(asset)}")
+            Log.d(ReaderCacheTag, "$action ${pageLabel(page)}")
         }
     }
+}
+
+private fun decodeReaderPage(bytes: ByteArray, longEdge: Int): Bitmap? {
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+    val width = bounds.outWidth.toLong()
+    val height = bounds.outHeight.toLong()
+    if (width <= 0 || height <= 0) return null
+
+    var sample = 1
+    while ((width / sample + 1) * (height / sample + 1) > 3_145_728L || maxOf(width, height) / sample > longEdge) {
+        sample *= 2
+    }
+    val options = BitmapFactory.Options().apply { inSampleSize = sample }
+    return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
 }
