@@ -1,6 +1,5 @@
 package com.chrisshen.komangapocket.android
 
-import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.ColorScheme
 import androidx.compose.material3.MaterialTheme
@@ -74,6 +73,10 @@ internal object PocketMetrics {
     val lg = 24.dp
     val xl = 32.dp
     val touch = 48.dp
+    val accountRow = 52.dp
+    val accountGroupRadius = 28.dp
+    val accountGroupSpacing = 30.dp
+    val accountMax = 560.dp
     val floatingNavWidth = 280.dp
     val floatingNavTabHeight = 54.dp
     val floatingNavIcon = 28.dp
@@ -96,10 +99,16 @@ internal object PocketMetrics {
 internal val ColorScheme.quietInk: Color
     get() = if (background.luminance() > 0.5f) Color(0xFF71645C) else Color(0xFFAE9FA5)
 
+internal val ColorScheme.apricot: Color
+    get() = if (background.luminance() > 0.5f) Color(0xFFF7E8DB) else Color(0xFF3B2D27)
+
+internal val ColorScheme.settingsPaper: Color
+    get() = if (background.luminance() > 0.5f) Color.White else surface
+
 @Composable
-internal fun PocketTheme(content: @Composable () -> Unit) {
+internal fun PocketTheme(dark: Boolean = PocketAppearance.System.isDark(), content: @Composable () -> Unit) {
     MaterialTheme(
-        colorScheme = if (isSystemInDarkTheme()) DarkColors else LightColors,
+        colorScheme = if (dark) DarkColors else LightColors,
         typography = PocketTypography,
         shapes = Shapes(
             extraSmall = RoundedCornerShape(4.dp), small = RoundedCornerShape(7.dp),

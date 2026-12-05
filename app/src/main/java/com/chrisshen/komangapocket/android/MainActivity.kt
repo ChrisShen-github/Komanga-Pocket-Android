@@ -24,19 +24,24 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.CornerSize
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.automirrored.filled.MenuBook
-import androidx.compose.material.icons.automirrored.filled.Sort
 import androidx.compose.material.icons.filled.Bookmark
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.ChevronLeft
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Clear
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.RadioButtonUnchecked
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.SwapVert
+import androidx.compose.material.icons.automirrored.outlined.MenuBook
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -44,22 +49,35 @@ import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.scale
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.RectangleShape
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.hideFromAccessibility
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
+import androidx.core.view.WindowCompat
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -70,7 +88,15 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        setContent { PocketTheme { PocketApp(pocket) } }
+        setContent {
+            val dark = pocket.settings.appearance.isDark()
+            LaunchedEffect(dark) {
+                val bars = WindowCompat.getInsetsController(window, window.decorView)
+                bars.isAppearanceLightStatusBars = !dark
+                bars.isAppearanceLightNavigationBars = !dark
+            }
+            PocketTheme(dark) { PocketApp(pocket) }
+        }
     }
 
     override fun onStart() {
@@ -111,7 +137,7 @@ private object DemoCatalog {
 private val LocalPocketOnline = staticCompositionLocalOf<PocketOnline?> { null }
 
 @Composable
-private fun PocketApp(model: PocketModel? = null) {
+private fun PocketApp(model: PocketModel? = null, settings: PocketSettings? = model?.settings) {
     var selectedTab by rememberSaveable { mutableStateOf(PocketTab.Home) }
     var demoMode by rememberSaveable { mutableStateOf(model == null) }
     var demoBookId by rememberSaveable { mutableStateOf<String?>(null) }
@@ -120,10 +146,13 @@ private fun PocketApp(model: PocketModel? = null) {
     var demoPage by rememberSaveable { mutableStateOf(1) }
     var showingForm by rememberSaveable { mutableStateOf(false) }
     var connectionIdAtOpen by rememberSaveable { mutableStateOf<String?>(null) }
+    var accountPage by rememberSaveable { mutableStateOf<PocketAccountPage?>(null) }
+    var readerSettingsOpen by rememberSaveable { mutableStateOf(false) }
     var searchRequest by rememberSaveable { mutableStateOf(false) }
     val stateHolder = rememberSaveableStateHolder()
     val colors = MaterialTheme.colorScheme
     val online = model?.online
+    val readerPreferences = settings?.reader ?: PocketReaderPreferences()
     val completedConnectionId = model?.completedConnectionId
     val demo = online == null && demoMode
     val onlineDetail = model?.detail
@@ -140,6 +169,9 @@ private fun PocketApp(model: PocketModel? = null) {
     }
     LaunchedEffect(completedConnectionId) {
         if (completedConnectionId != null && completedConnectionId != connectionIdAtOpen) showingForm = false
+    }
+    LaunchedEffect(reading, demoChapter?.id) {
+        if (reading == null && demoChapter == null) readerSettingsOpen = false
     }
 
     fun openConnection() {
@@ -166,13 +198,14 @@ private fun PocketApp(model: PocketModel? = null) {
         }
     }
 
-    BackHandler(!showingForm && (reading != null || demoChapter != null || detail != null ||
+    BackHandler(!showingForm && !readerSettingsOpen && (reading != null || demoChapter != null || detail != null ||
         model?.openingReader == true || selectedTab != PocketTab.Home || demo && model != null)) {
         when {
             reading != null -> model.closeReader()
             demoChapter != null -> demoChapterId = null
             model?.openingReader == true -> model.cancelOpeningReader()
             detail != null -> closeDetail()
+            selectedTab == PocketTab.Me && accountPage != null -> accountPage = null
             selectedTab != PocketTab.Home -> selectedTab = PocketTab.Home
             else -> demoMode = false
         }
@@ -187,6 +220,8 @@ private fun PocketApp(model: PocketModel? = null) {
                 chapter = reading.chapter.title,
                 pageCount = reading.chapter.pageCount,
                 startPage = reading.startPage,
+                preferences = readerPreferences,
+                onSettings = { readerSettingsOpen = true },
                 loadPage = { reading.session.images.page(reading.chapter, it + 1) },
                 onPageChanged = { model.markPage(reading, it + 1) },
                 onBack = model::closeReader,
@@ -195,6 +230,9 @@ private fun PocketApp(model: PocketModel? = null) {
                 beforeRetry = { reading.session.images.invalidatePage(reading.chapter, it + 1) },
             )
         }
+        if (readerSettingsOpen && settings != null) {
+            PocketReaderSettingsSheet(settings, onDismiss = { readerSettingsOpen = false })
+        }
         return
     }
     if (demoChapter != null) {
@@ -202,9 +240,14 @@ private fun PocketApp(model: PocketModel? = null) {
             PocketReader(
                 title = DemoCatalog.series.first().title, chapter = demoChapter.title,
                 pages = DemoCatalog.pages, startPage = demoStart,
+                preferences = readerPreferences,
+                onSettings = if (settings == null) null else ({ readerSettingsOpen = true }),
                 onPageChanged = { if (demoChapter.id == "rain-2") demoPage = it + 1 },
                 onBack = { demoChapterId = null },
             )
+        }
+        if (readerSettingsOpen && settings != null) {
+            PocketReaderSettingsSheet(settings, onDismiss = { readerSettingsOpen = false })
         }
         return
     }
@@ -272,7 +315,19 @@ private fun PocketApp(model: PocketModel? = null) {
                                 PocketTab.Library -> if (demo || online != null) {
                                     PocketLibrary(searchRequest, scrollClearance, { searchRequest = false }, ::openDetails)
                                 } else PocketWelcome(scrollClearance, model, ::openConnection, ::showDemo)
-                                PocketTab.Me -> PocketMe(scrollClearance, model, demo, ::openConnection, ::showDemo)
+                                PocketTab.Me -> {
+                                    val page = accountPage
+                                    if (page != null && model != null) {
+                                        stateHolder.SaveableStateProvider("account-${page.name}") {
+                                            PocketAccountDestination(page, scrollClearance, model,
+                                                onBack = { accountPage = null }, onConnect = ::openConnection)
+                                        }
+                                    } else {
+                                        PocketAccount(scrollClearance, model, demo, ::openConnection, ::showDemo) {
+                                            accountPage = it
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -281,7 +336,10 @@ private fun PocketApp(model: PocketModel? = null) {
         }
     }
     if (showingForm && model != null) {
-        KomgaServerSheet(model, onDismiss = { showingForm = false })
+        KomgaServerSheet(model, onDismiss = {
+            showingForm = false
+            model.clearConnectionError()
+        })
     }
 }
 
@@ -515,6 +573,7 @@ private fun PocketLibrary(focusSearch: Boolean, scrollClearance: Dp, onFocused: 
     }
     BoxWithConstraints(Modifier.widthIn(max = PocketMetrics.libraryMax).fillMaxSize()) {
         val textScale = LocalDensity.current.fontScale
+        val inlineDemoBadge = maxWidth >= 390.dp && textScale <= 1.1f
         val columns = when {
             textScale >= 1.8f -> 1
             maxWidth < PocketMetrics.compactGrid || textScale >= 1.35f -> 2
@@ -526,7 +585,7 @@ private fun PocketLibrary(focusSearch: Boolean, scrollClearance: Dp, onFocused: 
         LazyVerticalGrid(
             columns = GridCells.Fixed(columns), modifier = Modifier.fillMaxSize(), state = gridState,
             contentPadding = PaddingValues(
-                start = PocketMetrics.gutter, end = PocketMetrics.gutter, top = PocketMetrics.gutter,
+                start = PocketMetrics.gutter, end = PocketMetrics.gutter, top = PocketMetrics.xs,
                 bottom = PocketMetrics.gutter + scrollClearance,
             ),
             horizontalArrangement = Arrangement.spacedBy(PocketMetrics.sm),
@@ -534,17 +593,16 @@ private fun PocketLibrary(focusSearch: Boolean, scrollClearance: Dp, onFocused: 
         ) {
             item(span = { GridItemSpan(maxLineSpan) }) {
                 Column(verticalArrangement = Arrangement.spacedBy(PocketMetrics.sm)) {
-                    Masthead()
-                    OutlinedTextField(
-                        value = query, onValueChange = { query = it },
-                        modifier = Modifier.fillMaxWidth().focusRequester(searchFocus), singleLine = true,
-                        label = { Text("搜索标题或作者") }, shape = MaterialTheme.shapes.medium,
-                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                        leadingIcon = { Icon(Icons.Default.Search, null) },
-                        trailingIcon = if (query.isEmpty()) null else ({
-                            IconButton(onClick = { query = "" }) { Icon(Icons.Default.Clear, "清除搜索") }
-                        }),
-                    )
+                    if (online == null && inlineDemoBadge) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(PocketMetrics.xs)) {
+                            Box(Modifier.weight(1f)) { Masthead() }
+                            CatalogDemoBadge()
+                        }
+                    } else {
+                        Masthead()
+                        if (online == null) CatalogDemoBadge()
+                    }
+                    CatalogSearch(query, { query = it }, searchFocus)
                     LaunchedEffect(focusSearch) {
                         if (focusSearch) {
                             searchFocus.requestFocus()
@@ -553,18 +611,32 @@ private fun PocketLibrary(focusSearch: Boolean, scrollClearance: Dp, onFocused: 
                         }
                     }
                     Box {
-                        OutlinedButton(onClick = { sortMenu = true }, shape = MaterialTheme.shapes.medium) {
-                            Icon(Icons.AutoMirrored.Filled.Sort, null, Modifier.size(PocketMetrics.md))
+                        OutlinedButton(
+                            onClick = { sortMenu = true },
+                            shape = RoundedCornerShape(14.dp),
+                            border = androidx.compose.foundation.BorderStroke(
+                                PocketMetrics.hairline, if (sortByTitle) colors.primaryContainer else colors.outlineVariant,
+                            ),
+                            colors = ButtonDefaults.outlinedButtonColors(
+                                containerColor = if (sortByTitle) colors.primaryContainer else colors.surface,
+                                contentColor = if (sortByTitle) colors.primary else colors.onSurface,
+                            ),
+                            contentPadding = PaddingValues(horizontal = PocketMetrics.sm),
+                        ) {
+                            Icon(Icons.Default.SwapVert, null, Modifier.size(PocketMetrics.md))
                             Spacer(Modifier.width(PocketMetrics.xs))
-                            Text("排序")
+                            Text("排序", style = MaterialTheme.typography.labelMedium)
                         }
                         DropdownMenu(expanded = sortMenu, onDismissRequest = { sortMenu = false }) {
-                            DropdownMenuItem(text = { Text("入库顺序") }, onClick = { sortByTitle = false; sortMenu = false })
-                            DropdownMenuItem(text = { Text("作品标题") }, onClick = { sortByTitle = true; sortMenu = false })
+                            DropdownMenuItem(text = { Text("默认顺序") }, onClick = { sortByTitle = false; sortMenu = false })
+                            DropdownMenuItem(text = { Text("按标题") }, onClick = { sortByTitle = true; sortMenu = false })
                         }
                     }
+                    HorizontalDivider(color = colors.outlineVariant)
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(PocketMetrics.sm)) {
-                        if (total != null) Text("$total 部作品", style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant)
+                        if (total != null) Text("$total 部作品",
+                            style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                            color = colors.onSurfaceVariant)
                         HorizontalDivider(Modifier.weight(1f), color = colors.outlineVariant)
                     }
                 }
@@ -595,6 +667,62 @@ private fun PocketLibrary(focusSearch: Boolean, scrollClearance: Dp, onFocused: 
 }
 
 @Composable
+private fun CatalogDemoBadge() {
+    val colors = MaterialTheme.colorScheme
+    Text(
+        "演示数据", style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant,
+        modifier = Modifier.background(colors.surfaceVariant, CircleShape)
+            .padding(horizontal = PocketMetrics.xs, vertical = PocketMetrics.xxs),
+    )
+}
+
+@Composable
+private fun CatalogSearch(value: String, onValueChange: (String) -> Unit, focusRequester: FocusRequester) {
+    val colors = MaterialTheme.colorScheme
+    val type = MaterialTheme.typography.bodyLarge
+    val focusManager = LocalFocusManager.current
+    val keyboard = LocalSoftwareKeyboardController.current
+    val shape = RoundedCornerShape(14.dp)
+    val label = "搜索标题或作者"
+    var focused by remember { mutableStateOf(false) }
+    BasicTextField(
+        value = value, onValueChange = onValueChange, singleLine = true,
+        modifier = Modifier.fillMaxWidth().focusRequester(focusRequester)
+            .onFocusChanged { focused = it.isFocused }
+            .semantics { contentDescription = label },
+        textStyle = type.copy(color = colors.onSurface),
+        cursorBrush = SolidColor(colors.primary),
+        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search, autoCorrectEnabled = false),
+        keyboardActions = KeyboardActions(onSearch = {
+            focusManager.clearFocus()
+            keyboard?.hide()
+        }),
+        decorationBox = { innerField ->
+            Row(
+                Modifier.fillMaxWidth().heightIn(min = PocketMetrics.touch)
+                    .background(colors.surface, shape)
+                    .border(PocketMetrics.hairline, if (focused) colors.primary else colors.outlineVariant, shape)
+                    .padding(start = PocketMetrics.sm, end = if (value.isEmpty()) PocketMetrics.sm else 0.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(PocketMetrics.xs),
+            ) {
+                Icon(Icons.Default.Search, null, Modifier.size(PocketMetrics.gutter), tint = colors.onSurfaceVariant)
+                Box(Modifier.weight(1f).padding(vertical = PocketMetrics.xs), contentAlignment = Alignment.CenterStart) {
+                    if (value.isEmpty()) Text(label, color = colors.quietInk, style = type, maxLines = 1,
+                        overflow = TextOverflow.Ellipsis, modifier = Modifier.semantics { hideFromAccessibility() })
+                    innerField()
+                }
+                if (value.isNotEmpty()) {
+                    IconButton(onClick = { onValueChange("") }) {
+                        Icon(Icons.Default.Clear, "清除搜索", Modifier.size(PocketMetrics.gutter), tint = colors.onSurfaceVariant)
+                    }
+                }
+            }
+        },
+    )
+}
+
+@Composable
 private fun CoverTile(
     book: KomgaSeries,
     modifier: Modifier,
@@ -602,23 +730,29 @@ private fun CoverTile(
     onClick: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
-    Column(modifier.clickable(role = Role.Button, onClick = onClick), verticalArrangement = Arrangement.spacedBy(PocketMetrics.xxs)) {
+    Column(modifier.clickable(role = Role.Button, onClick = onClick), verticalArrangement = Arrangement.spacedBy(PocketMetrics.xs)) {
         Box {
-            Cover(book, Modifier.fillMaxWidth())
+            Cover(book, Modifier.fillMaxWidth().then(
+                if (showAuthor) Modifier.shadow(5.dp, MaterialTheme.shapes.small) else Modifier,
+            ))
             val reading = book.inProgressCount > 0
             val finished = book.bookCount > 0 && book.readCount >= book.bookCount
             if (showAuthor && (reading || finished)) {
-                Surface(Modifier.align(Alignment.BottomEnd).padding(PocketMetrics.xxs), shape = CircleShape, color = colors.surface) {
-                    Icon(if (reading) Icons.Default.Bookmark else Icons.Default.CheckCircle,
-                        if (reading) "阅读中" else "已读", Modifier.padding(PocketMetrics.xxs).size(PocketMetrics.md), tint = colors.primary)
+                Surface(Modifier.align(Alignment.BottomEnd).padding(PocketMetrics.xxs),
+                    shape = RoundedCornerShape(9.dp), color = colors.surface) {
+                    Icon(if (reading) Icons.AutoMirrored.Filled.MenuBook else Icons.Default.CheckCircle,
+                        if (reading) "阅读中" else "已读", Modifier.padding(PocketMetrics.xxs).size(14.dp),
+                        tint = if (reading) colors.primary else colors.onSurfaceVariant)
                 }
             }
         }
-        Text(book.title, style = MaterialTheme.typography.titleMedium, maxLines = 2,
-            overflow = TextOverflow.Ellipsis)
-        if (showAuthor && book.author.isNotBlank()) {
-            Text(book.author, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant,
-                maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Column(verticalArrangement = Arrangement.spacedBy(PocketMetrics.xxs)) {
+            Text(book.title, style = MaterialTheme.typography.titleMedium, maxLines = 2,
+                overflow = TextOverflow.Ellipsis)
+            if (showAuthor && book.author.isNotBlank()) {
+                Text(book.author, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
         }
     }
 }
@@ -678,21 +812,29 @@ private fun PocketDetail(
         unread != null -> "开始阅读"
         else -> "重新阅读"
     }
-    val chapterShape = MaterialTheme.shapes.large
+    val chapterShape = RoundedCornerShape(14.dp)
     LazyColumn(
         Modifier.widthIn(max = PocketMetrics.detailMax).fillMaxSize(),
         contentPadding = PaddingValues(horizontal = PocketMetrics.gutter, vertical = PocketMetrics.sm),
     ) {
         item {
-            IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "返回") }
+            IconButton(
+                onClick = onBack,
+                colors = IconButtonDefaults.iconButtonColors(containerColor = colors.surface),
+            ) {
+                val mirror = if (LocalLayoutDirection.current == LayoutDirection.Rtl) -1f else 1f
+                Icon(Icons.Default.ChevronLeft, "返回", Modifier.scale(scaleX = mirror, scaleY = 1f))
+            }
             Spacer(Modifier.height(PocketMetrics.lg))
         }
         item {
             BoxWithConstraints {
-                val expanded = maxWidth >= PocketMetrics.mediumWindow
+                val largeText = LocalDensity.current.fontScale >= 1.45f
+                val expanded = maxWidth >= 580.dp && !largeText
                 if (expanded) {
+                    val coverWidth = (maxWidth * 0.27f).coerceIn(180.dp, 210.dp)
                     Row(horizontalArrangement = Arrangement.spacedBy(PocketMetrics.xl)) {
-                        Cover(book, Modifier.width(PocketMetrics.wideCover))
+                        Cover(book, Modifier.width(coverWidth).shadow(8.dp, MaterialTheme.shapes.small))
                         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(PocketMetrics.md)) {
                             BookHeading(book)
                             Synopsis(book)
@@ -701,19 +843,26 @@ private fun PocketDetail(
                         }
                     }
                 } else {
+                    val stacked = maxWidth < 322.dp || largeText
+                    val coverWidth = (maxWidth * 0.415f).coerceIn(140.dp, 160.dp)
+                    val shape = RoundedCornerShape(22.dp)
+                    val tint = Brush.linearGradient(
+                        listOf(colors.apricot.copy(alpha = 0.52f), Color.Transparent),
+                    )
                     Column(verticalArrangement = Arrangement.spacedBy(PocketMetrics.lg)) {
-                        Surface(color = colors.surface, shape = MaterialTheme.shapes.extraLarge,
+                        Surface(color = colors.surface, shape = shape,
                             border = androidx.compose.foundation.BorderStroke(PocketMetrics.hairline, colors.outlineVariant)) {
-                            val largeText = LocalDensity.current.fontScale >= 1.45f
-                            if (largeText) {
-                                Column(Modifier.fillMaxWidth().padding(PocketMetrics.md), verticalArrangement = Arrangement.spacedBy(PocketMetrics.md)) {
-                                    Cover(book, Modifier.width(PocketMetrics.detailCover))
+                            val body = Modifier.fillMaxWidth().background(tint).padding(PocketMetrics.md)
+                            val coverModifier = Modifier.width(coverWidth).shadow(8.dp, MaterialTheme.shapes.small)
+                            if (stacked) {
+                                Column(body, verticalArrangement = Arrangement.spacedBy(PocketMetrics.md)) {
+                                    Cover(book, coverModifier)
                                     BookHeading(book)
                                 }
                             } else {
-                                Row(Modifier.fillMaxWidth().padding(PocketMetrics.md), verticalAlignment = Alignment.CenterVertically,
+                                Row(body, verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(PocketMetrics.md)) {
-                                    Cover(book, Modifier.width(PocketMetrics.detailCover))
+                                    Cover(book, coverModifier)
                                     Column(Modifier.weight(1f)) { BookHeading(book) }
                                 }
                             }
@@ -727,16 +876,16 @@ private fun PocketDetail(
         }
         item {
             HorizontalDivider(color = colors.outlineVariant)
-            Spacer(Modifier.height(PocketMetrics.md))
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween,
-                modifier = Modifier.fillMaxWidth()) {
+            Spacer(Modifier.height(PocketMetrics.sm))
+            FlowRow(horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
                 SectionTitle("章节")
                 if (chapters.isNotEmpty()) {
                     Text("已读 ${chapters.count { it.progress?.completed == true }} / ${chapters.size} 章",
-                        color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
+                        modifier = Modifier.align(Alignment.CenterVertically), color = colors.onSurfaceVariant,
+                        style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace))
                 }
             }
-            Spacer(Modifier.height(PocketMetrics.md))
+            Spacer(Modifier.height(PocketMetrics.sm))
             when (val status = detail.chapters) {
                 PocketLoad.Loading -> PocketLoading("正在加载章节")
                 is PocketLoad.Failed -> PocketRetry(status.message, onRetry)
@@ -769,7 +918,7 @@ private fun BookHeading(book: KomgaSeries) {
         if (!library.isNullOrBlank()) {
             Text(library, style = MaterialTheme.typography.labelMedium,
                 color = colors.onPrimaryContainer,
-                modifier = Modifier.background(colors.primaryContainer, MaterialTheme.shapes.medium)
+                modifier = Modifier.background(colors.primaryContainer, RoundedCornerShape(9.dp))
                     .padding(horizontal = PocketMetrics.xs, vertical = PocketMetrics.xxs))
         }
         Text(book.title, style = MaterialTheme.typography.headlineSmall, modifier = Modifier.semantics { heading() })
@@ -779,8 +928,8 @@ private fun BookHeading(book: KomgaSeries) {
 
 @Composable
 private fun ResumeButton(label: String, enabled: Boolean, modifier: Modifier, onClick: () -> Unit) {
-    Button(onClick = onClick, enabled = enabled, modifier = modifier.heightIn(min = PocketMetrics.touch), shape = MaterialTheme.shapes.medium) {
-        Icon(Icons.AutoMirrored.Filled.MenuBook, null, Modifier.size(PocketMetrics.gutter))
+    Button(onClick = onClick, enabled = enabled, modifier = modifier.heightIn(min = PocketMetrics.touch), shape = RoundedCornerShape(14.dp)) {
+        Icon(Icons.AutoMirrored.Outlined.MenuBook, null, Modifier.size(PocketMetrics.gutter))
         Spacer(Modifier.width(PocketMetrics.xs))
         Text(label)
     }
@@ -788,9 +937,27 @@ private fun ResumeButton(label: String, enabled: Boolean, modifier: Modifier, on
 
 @Composable
 private fun Synopsis(book: KomgaSeries) {
-    if (book.summary.isNotBlank()) Column(verticalArrangement = Arrangement.spacedBy(PocketMetrics.xs)) {
+    if (book.summary.isBlank()) return
+    var expanded by rememberSaveable(book.id) { mutableStateOf(false) }
+    var overflows by remember(book.id, book.summary) { mutableStateOf(expanded) }
+    Column(verticalArrangement = Arrangement.spacedBy(PocketMetrics.xs)) {
         SectionTitle("简介")
-        Text(book.summary, style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Text(
+            book.summary, style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = if (expanded) Int.MAX_VALUE else 4, overflow = TextOverflow.Ellipsis,
+            onTextLayout = { if (!expanded) overflows = it.hasVisualOverflow },
+        )
+        if (overflows) {
+            TextButton(
+                onClick = { expanded = !expanded }, contentPadding = PaddingValues(0.dp),
+                modifier = Modifier.heightIn(min = PocketMetrics.touch),
+            ) {
+                Icon(if (expanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore, null,
+                    Modifier.size(PocketMetrics.md))
+                Spacer(Modifier.width(PocketMetrics.xs))
+                Text(if (expanded) "收起简介" else "展开简介")
+            }
+        }
     }
 }
 
@@ -802,9 +969,9 @@ private fun ChapterRow(chapter: KomgaBook, current: Boolean, enabled: Boolean, o
     val status = when {
         chapter.isEpub -> "EPUB · 暂不支持"
         chapter.pageCount < 1 -> "暂无页图"
-        progress?.completed == true -> "${chapter.pageCount} 页 · 已读"
-        progress != null && progress.page > 0 -> "${chapter.pageCount} 页 · 已读至第 ${progress.page} 页"
-        else -> "${chapter.pageCount} 页 · 未读"
+        progress?.completed == true -> "已读"
+        progress != null && progress.page > 0 -> "已读至第 ${progress.page} 页"
+        else -> "未读"
     }
     val marker = when {
         progress?.completed == true -> Icons.Default.CheckCircle
@@ -814,72 +981,25 @@ private fun ChapterRow(chapter: KomgaBook, current: Boolean, enabled: Boolean, o
     Row(
         Modifier.fillMaxWidth().background(if (current) colors.primaryContainer else colors.surface)
             .clickable(enabled = canRead && enabled, role = Role.Button, onClick = onRead)
-            .heightIn(min = PocketMetrics.touch).padding(PocketMetrics.sm),
-        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(PocketMetrics.sm),
+            .heightIn(min = PocketMetrics.touch).padding(horizontal = PocketMetrics.sm, vertical = PocketMetrics.xs),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(PocketMetrics.xs),
     ) {
-        Icon(marker, null, tint = if (progress != null) colors.primary else colors.onSurfaceVariant)
+        Box(Modifier.width(PocketMetrics.gutter), contentAlignment = Alignment.Center) {
+            Icon(marker, null, Modifier.size(PocketMetrics.md),
+                tint = if (progress?.completed == true || (progress?.page ?: 0) > 0) colors.primary else colors.quietInk)
+        }
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(PocketMetrics.xxs)) {
             Text(chapter.title, style = MaterialTheme.typography.titleMedium)
-            Text(status, style = MaterialTheme.typography.bodySmall, color = if (current) colors.primary else colors.onSurfaceVariant)
-        }
-        if (canRead) Icon(Icons.Default.ChevronRight, null, tint = colors.onSurfaceVariant)
-    }
-}
-
-@Composable
-private fun PocketMe(scrollClearance: Dp, model: PocketModel?, demo: Boolean, onConnect: () -> Unit, onDemo: () -> Unit) {
-    val colors = MaterialTheme.colorScheme
-    val saved = model?.savedServer
-    val online = model?.online
-    var confirmRemoval by rememberSaveable { mutableStateOf(false) }
-    Column(Modifier.widthIn(max = PocketMetrics.homeMax).fillMaxWidth().verticalScroll(rememberScrollState())
-        .padding(start = PocketMetrics.gutter, end = PocketMetrics.gutter, top = PocketMetrics.gutter,
-            bottom = PocketMetrics.gutter + scrollClearance),
-        verticalArrangement = Arrangement.spacedBy(PocketMetrics.md)) {
-        SectionTitle("服务器")
-        if (saved != null || demo) {
-            Surface(shape = MaterialTheme.shapes.large, color = colors.surface) {
-                ListItem(headlineContent = { Text(saved?.identity?.name ?: "演示漫画库") },
-                    supportingContent = { Text(saved?.credentials?.address ?: "本地演示内容") },
-                    leadingContent = { Icon(painterResource(PocketTab.Library.icon), null) },
-                    colors = ListItemDefaults.colors(containerColor = colors.surface))
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(PocketMetrics.xs)) {
+                if (canRead) Text("${chapter.pageCount} 页",
+                    style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                    color = colors.onSurfaceVariant)
+                Text(status, style = MaterialTheme.typography.bodySmall,
+                    color = if (current) colors.primary else colors.onSurfaceVariant)
             }
         }
-        if (model != null) {
-            if (model.connecting) PocketLoading("正在连接 Komga")
-            model.connectionError?.let { Text(it, color = colors.error) }
-            if (saved == null) {
-                Button(onClick = onConnect, enabled = !model.connecting, shape = MaterialTheme.shapes.medium) {
-                    Text("添加 Komga 服务器")
-                }
-                if (!demo) TextButton(onClick = onDemo, enabled = !model.connecting) { Text("浏览演示漫画库") }
-            } else {
-                if (online == null) TextButton(onClick = model::reconnect, enabled = !model.connecting) { Text("重新连接") }
-                TextButton(onClick = onConnect, enabled = !model.connecting) { Text("更换服务器") }
-                TextButton(onClick = { confirmRemoval = true }, enabled = !model.connecting) { Text("移除服务器") }
-            }
-            if (model.syncConflict != null || model.syncPending) {
-                HorizontalDivider(color = colors.outlineVariant)
-                SectionTitle("阅读进度")
-                if (model.syncConflict != null) {
-                    TextButton(onClick = model::presentConflict) { Text("处理不同的阅读位置") }
-                } else TextButton(onClick = model::flushProgress) { Text("重试同步") }
-            }
-        }
-        HorizontalDivider(color = colors.outlineVariant)
-        SectionTitle("关于")
-        Text("Komanga Pocket", style = MaterialTheme.typography.titleMedium)
-    }
-    if (confirmRemoval && model != null) {
-        AlertDialog(
-            onDismissRequest = { confirmRemoval = false }, title = { Text("移除服务器？") },
-            text = { Text("会清除这个设备保存的连接信息。") },
-            confirmButton = { TextButton(onClick = {
-                confirmRemoval = false
-                model.disconnect()
-            }) { Text("移除") } },
-            dismissButton = { TextButton(onClick = { confirmRemoval = false }) { Text("取消") } },
-        )
+        if (canRead && LocalDensity.current.fontScale < 1.45f)
+            Icon(Icons.Default.ChevronRight, null, Modifier.size(PocketMetrics.md), tint = colors.quietInk)
     }
 }
 
@@ -887,5 +1007,7 @@ private fun PocketMe(scrollClearance: Dp, model: PocketModel?, demo: Boolean, on
 @Preview(showBackground = true, widthDp = 1024, heightDp = 768, locale = "zh-rCN")
 @Composable
 private fun PocketPreview() {
-    PocketTheme { PocketApp() }
+    val context = LocalContext.current
+    val settings = remember(context) { PocketSettings(context, storeName = null) }
+    PocketTheme { PocketApp(settings = settings) }
 }

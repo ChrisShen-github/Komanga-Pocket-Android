@@ -81,6 +81,7 @@ internal class PocketOnline(val client: KomgaClient, val connection: KomgaConnec
 }
 
 internal class PocketModel(private val app: Application) : AndroidViewModel(app) {
+    val settings = PocketSettings(app)
     private val serverStore = KomgaStore(app)
     private val connectivity = app.getSystemService(ConnectivityManager::class.java)
     private val networkChanges = object : ConnectivityManager.NetworkCallback() {
