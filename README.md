@@ -63,3 +63,9 @@ bash ./gradlew :app:assembleDebug :app:lintDebug
 ```
 
 生成的调试 APK 在 `app/build/outputs/apk/debug/app-debug.apk`。已经装了签名版时，可以用 `-PpocketQa` 构建一个能与它并存的调试包。
+
+## 开源许可证
+
+Komanga Pocket 源码采用 [GNU 通用公共许可证第 3 版（GPL-3.0-only）](LICENSE)。
+
+Komanga Pocket 的应用名称、App 图标和仓库中的漫画截图不在本项目的 GPL 授权范围内。截图中的漫画作品及封面版权归各自权利人。
