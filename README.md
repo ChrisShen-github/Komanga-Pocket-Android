@@ -1,11 +1,63 @@
+<img src="app/src/main/res/drawable-nodpi/app_icon.png" width="72" alt="Komanga Pocket 图标">
+
 # Komanga Pocket for Android
 
-连接自建 Komga 的原生 Android 漫画阅读器。本目录是独立的 Kotlin 与 Jetpack Compose 工程。
+Komanga Pocket 是一个连接自建 Komga 的 Android 漫画阅读器。可以在手机上逛自己的漫画库，从上次读到的那一页接着看，出门前也可以先把章节下载好。
 
-当前预览版为 `0.1.8-preview`（Build 9）。漫画库优先显示本机封面，在停稳时预热附近封面。漫画库可恢复最近缓存的作品和章节，离线打开已下载的章节。在线阅读优先复用同版本的下载页。阅读器支持滑动或点按翻页、双指缩放、页图亮度、背景、页书签和章间切换。支持多服务器、漫画库筛选和布局、阅读历史、统计、收藏夹、双页、连续滚动和离线下载。内置与 iOS 相同的演示漫画库可单独打开。[页面对应与开发计划](docs/first-round.md)
+Android 版用 Kotlin 和 Jetpack Compose 编写，保留了 iOS 版的杂志刊头、封面排版和底部三个入口。窗口拉宽后，导航会移到侧边，漫画库和详情也会重新排版。
 
-在 Android Studio 中打开本目录，完成 Gradle 同步后运行 `app`。也可以在 PowerShell 执行 `.\gradlew.bat :app:assembleDebug :app:lintDebug`。CLI 需要可用的 JDK 和 Android SDK，实际编译版本见 `app/build.gradle.kts`。
+当前版本 **0.1.8-preview（Build 9）** · Android 8.0 及以上
 
-首次启动点「添加 Komga 服务器」，输入完整地址并选择账号密码或 API Key。地址支持端口和反向代理子路径。可从「我的」更换服务器，或处理与服务器不同的阅读位置。
+[Android 下载（Releases）](https://github.com/ChrisShen-github/Komanga-Pocket-Android/releases) · [Komanga Pocket iOS 版](https://github.com/ChrisShen-github/Komanga-Pocket-IOS)
 
-打开作品后可选章节或继续阅读。阅读器中央点按开合工具栏，右滑默认前进，翻页手势和方向可在阅读设置中调整。工具栏也可以加书签、切换章节或在末页标为已读。
+## 截图
+
+| 首页 | 漫画库 | 作品详情 | 阅读器 |
+| :---: | :---: | :---: | :---: |
+| <img src="docs/media/readme-home.jpg" width="180" alt="完整首页，显示《哆啦A梦》的续读卡片和下方的漫画书架"> | <img src="docs/media/readme-library.jpg" width="180" alt="六部作品在漫画库中排成三列两行"> | <img src="docs/media/readme-detail.jpg" width="180" alt="《更衣人偶坠入爱河》的封面、简介和章节列表"> | <img src="docs/media/readme-reader.jpg" width="180" alt="阅读器打开《更衣人偶坠入爱河》的漫画页"> |
+
+截图中的作品来自普通漫画库，手机和平板的详情与阅读器都展示《更衣人偶坠入爱河》。
+
+### Android 平板 · 横屏
+
+| 首页 | 漫画库 |
+| :---: | :---: |
+| [<img src="docs/media/readme-tablet-home.jpg" width="420" alt="平板首页，侧栏旁显示哆啦A梦的续读卡片和下方书架">](docs/media/readme-tablet-home.jpg) | [<img src="docs/media/readme-tablet.jpg" width="420" alt="平板漫画库，左侧是导航栏，右侧是六列封面网格">](docs/media/readme-tablet.jpg) |
+| **作品详情** | **阅读器** |
+| [<img src="docs/media/readme-tablet-detail.jpg" width="420" alt="平板横屏下的更衣人偶坠入爱河作品详情">](docs/media/readme-tablet-detail.jpg) | [<img src="docs/media/readme-tablet-reader.jpg" width="420" alt="平板横屏阅读更衣人偶坠入爱河，显示页码和阅读工具栏">](docs/media/readme-tablet-reader.jpg) |
+
+## 安装和连接
+
+签名 APK 发布后可从 [GitHub Releases](https://github.com/ChrisShen-github/Komanga-Pocket-Android/releases) 对应版本的 Assets 下载。在 Android 设备上打开 `.apk` 即可安装。已经用 Android Studio 装过 Debug 包的设备会遇到签名冲突。没有安装包时，可以按下面的步骤从源码构建。
+
+1. 打开 App，点「添加 Komga 服务器」。手边没有服务器时，可以点「浏览演示漫画库」先试用。
+2. 填写手机能访问的服务器地址。地址可以带端口或反向代理子路径，例如 `https://manga.example.com/komga`。
+3. 选择账号密码或 API Key，点「连接服务器」。如果还没部署 Komga，可以先看 [Komga 搭建文档](https://komga.org/docs/category/installation/)。
+
+已经连上之后，可以从「我的 → 管理服务器」添加或切换连接。登录信息使用 Android Keystore 加密保存在设备上。
+
+## 找漫画和阅读
+
+- **浏览漫画库** · 可按作品名或作者搜索，也能按漫画库、阅读状态、标签和收藏夹筛选。手机默认三列，可以切换网格或列表。
+- **继续阅读** · 从首页找最近读过的作品，或打开详情选一话。阅读器默认隐藏工具栏，点屏幕中央唤出。默认往右滑进入下一页，可在「阅读设置」里改方向、手势和单页／双页／连续滚动模式。
+- **同步进度** · 在不同设备上使用同一个 Komga 账号，阅读位置通过服务器同步。离线阅读的进度先记在本机，恢复连接后再提交。
+- **离线阅读** · 从作品详情的章节列表下载，在「我的 → 下载」查看。完整下载的章节可以断网打开。离线浏览和搜索限于本机已缓存的目录。
+- **记录和收藏** · 页书签可以跳回保存的页。「我的」可查阅读历史、统计和收藏夹。这些记录和下载按本机的服务器及账号分开管理。
+
+## 从源码构建
+
+在 Android Studio 中打开仓库根目录，用 SDK Manager 安装 **Android SDK Platform 37**。Gradle JDK 可选 Android Studio 自带的 JDK。完成 Gradle 同步后，选 `app` 运行配置，再选设备或模拟器运行。
+
+Windows PowerShell
+
+```powershell
+.\gradlew.bat :app:assembleDebug :app:lintDebug
+```
+
+macOS 或 Linux
+
+```sh
+bash ./gradlew :app:assembleDebug :app:lintDebug
+```
+
+生成的调试 APK 在 `app/build/outputs/apk/debug/app-debug.apk`。已经装了签名版时，可以用 `-PpocketQa` 构建一个能与它并存的调试包。
