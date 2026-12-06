@@ -1,4 +1,6 @@
-<img src="app/src/main/res/drawable-nodpi/app_icon.png" width="72" alt="Komanga Pocket 图标">
+<p align="center">
+  <img src="app/src/main/res/drawable-nodpi/app_icon.png" width="72" alt="Komanga Pocket 图标">
+</p>
 
 # Komanga Pocket for Android
 
