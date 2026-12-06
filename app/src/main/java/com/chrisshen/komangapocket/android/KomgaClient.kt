@@ -17,6 +17,7 @@ import java.net.URI
 import java.net.URISyntaxException
 import java.net.URLEncoder
 import java.net.UnknownHostException
+import java.time.Instant
 import java.util.Base64
 import java.util.Locale
 import javax.net.ssl.SSLException
@@ -149,7 +150,11 @@ class KomgaClient(credentials: KomgaCredentials) {
         return result.pageContent(0).objects().asSequence()
             .filterNot { it.optBoolean("deleted") }
             .map { it.toBook() }
-            .filter { book -> !book.isEpub && book.progress?.let { !it.completed && it.page in 1..book.pageCount } == true }
+            .filter { book ->
+                book.progress?.let { progress ->
+                    !progress.completed && (book.isTextEpub || (book.canReadImages && progress.page in 1..book.pageCount))
+                } == true
+            }
             .distinctBy { it.seriesId }
             .toList()
     }
@@ -178,6 +183,50 @@ class KomgaClient(credentials: KomgaCredentials) {
         if (!completed && page < 1) throw KomgaException("阅读进度无效，请重新打开章节。")
         val body = if (completed) JSONObject().put("completed", true) else JSONObject().put("page", page)
         request("api/v1/books/${validatedIdentifier(bookId)}/read-progress", Target.Progress, body = body, method = "PATCH")
+    }
+
+    internal suspend fun epubManifest(bookId: String): EpubPublication = withContext(Dispatchers.IO) {
+        val id = validatedIdentifier(bookId)
+        val manifest = try {
+            getObject("api/v1/books/$id/manifest/epub", Target.EpubManifest)
+        } catch (error: KomgaException) {
+            if (error.status !in setOf(404, 405)) throw error
+            getObject("api/v1/books/$id/manifest", Target.EpubManifest)
+        }
+        parseEpubManifest(manifest, address, id)
+    }
+
+    internal suspend fun epubResource(bookId: String, href: String): EpubResource {
+        val path = epubResourcePath(href) ?: throw KomgaException("EPUB 资源路径无效。")
+        val resource = requestResponse("api/v1/books/${validatedIdentifier(bookId)}/resource/$path", Target.EpubResource)
+        val mediaType = resource.contentType?.substringBefore(';')?.trim()?.lowercase(Locale.ROOT)
+        return EpubResource(
+            mediaType?.takeUnless { it.isBlank() || it == "application/octet-stream" } ?: epubResourceType(path),
+            resource.value,
+        )
+    }
+
+    internal suspend fun epubProgression(bookId: String): EpubLocation? = withContext(Dispatchers.IO) {
+        val response = request("api/v1/books/${validatedIdentifier(bookId)}/progression", Target.EpubProgression)
+        if (response.isEmpty()) return@withContext null
+        parseEpubLocation(parseJson(response) as? JSONObject ?: invalidResponse()) ?: invalidResponse()
+    }
+
+    internal suspend fun writeEpubProgression(bookId: String, location: EpubLocation, modified: Instant) {
+        val id = validatedIdentifier(bookId)
+        val path = "api/v1/books/$id/progression"
+        try {
+            request(path, Target.EpubProgression, body = makeEpubProgression(location, modified), method = "PUT")
+        } catch (error: KomgaException) {
+            // Some books have one position per short section. Komga only accepts positions
+            // it can match, so retry a rejected scroll fraction at the nearest known point.
+            if (error.status != 400) throw error
+            val positions = getObject("api/v1/books/$id/positions", Target.EpubPositions)
+            val closest = withContext(Dispatchers.IO) { nearestEpubProgression(positions, location) }
+                ?: throw error
+            if (closest == location) throw error
+            request(path, Target.EpubProgression, body = makeEpubProgression(closest, modified), method = "PUT")
+        }
     }
 
     private suspend fun list(
@@ -214,14 +263,16 @@ class KomgaClient(credentials: KomgaCredentials) {
         body: JSONObject? = null,
     ): Any = withContext(Dispatchers.IO) {
         val bytes = request(path, target, query, body, method = if (body == null) "GET" else "POST")
-        try {
-            val parser = JSONTokener(bytes.decodeToString())
-            val value = parser.nextValue()
-            if (parser.nextClean() != '\u0000') invalidResponse()
-            value
-        } catch (_: JSONException) {
-            invalidResponse()
-        }
+        parseJson(bytes)
+    }
+
+    private fun parseJson(bytes: ByteArray): Any = try {
+        val parser = JSONTokener(bytes.decodeToString())
+        val value = parser.nextValue()
+        if (parser.nextClean() != '\u0000') invalidResponse()
+        value
+    } catch (_: JSONException) {
+        invalidResponse()
     }
 
     private suspend fun request(
@@ -230,17 +281,28 @@ class KomgaClient(credentials: KomgaCredentials) {
         query: List<Pair<String, String>> = emptyList(),
         body: JSONObject? = null,
         method: String = "GET",
-    ): ByteArray = withContext(Dispatchers.IO) {
+    ): ByteArray = requestResponse(path, target, query, body, method).value
+
+    private suspend fun requestResponse(
+        path: String,
+        target: Target,
+        query: List<Pair<String, String>> = emptyList(),
+        body: JSONObject? = null,
+        method: String = "GET",
+    ): Response.Bytes = withContext(Dispatchers.IO) {
         val queryString = query.joinToString("&") { (key, value) -> "${encodeQuery(key)}=${encodeQuery(value)}" }
         val endpoint = URI.create("$address/$path" + if (queryString.isEmpty()) "" else "?$queryString")
         val payload = body?.toString()?.encodeToByteArray()
         try {
             val first = send(endpoint, target, method, payload)
             when (first) {
-                is Response.Bytes -> first.value
-                is Response.Redirect -> when (val second = send(trailingSlashRedirect(endpoint, first.location), target, method, payload)) {
-                    is Response.Bytes -> second.value
-                    is Response.Redirect -> refusedRedirect()
+                is Response.Bytes -> first
+                is Response.Redirect -> {
+                    if (target == Target.EpubResource) refusedRedirect()
+                    when (val second = send(trailingSlashRedirect(endpoint, first.location), target, method, payload)) {
+                        is Response.Bytes -> second
+                        is Response.Redirect -> refusedRedirect()
+                    }
                 }
             }
         } catch (error: KomgaException) {
@@ -288,7 +350,7 @@ class KomgaClient(credentials: KomgaCredentials) {
         connection.useCaches = false
         connection.connectTimeout = TIMEOUT_MS
         connection.readTimeout = TIMEOUT_MS
-        connection.setRequestProperty("Accept", if (target.isImage) "image/*" else "application/json")
+        connection.setRequestProperty("Accept", target.accept)
         connection.setRequestProperty(authorization.first, authorization.second)
         if (body != null) {
             connection.doOutput = true
@@ -302,8 +364,8 @@ class KomgaClient(credentials: KomgaCredentials) {
         val status = connection.responseCode
         context.ensureActive()
         if (status in 300..399) return Response.Redirect(connection.getHeaderField("Location"))
-        if (method == "PATCH" && status == 204) return Response.Bytes(ByteArray(0))
-        if (status != 200 || method == "PATCH") throw statusError(status, target)
+        if (status == 204 && (method == "PATCH" || target == Target.EpubProgression)) return Response.Bytes(ByteArray(0), null)
+        if (status != 200 || method == "PATCH" || method == "PUT") throw statusError(status, target)
         if (target.isImage && connection.contentType?.startsWith("image/", ignoreCase = true) != true) invalidResponse()
         val size = connection.getHeaderFieldLong("Content-Length", -1)
         if (size > target.maxBytes) oversizedResponse()
@@ -320,17 +382,25 @@ class KomgaClient(credentials: KomgaCredentials) {
             output.toByteArray()
         }
         if (bytes.isEmpty()) invalidResponse()
-        return Response.Bytes(bytes)
+        return Response.Bytes(bytes, connection.contentType)
     }
 
     private sealed interface Response {
-        data class Bytes(val value: ByteArray) : Response
+        data class Bytes(val value: ByteArray, val contentType: String?) : Response
         data class Redirect(val location: String?) : Response
     }
 
-    private enum class Target(val maxBytes: Int = 4 * 1024 * 1024, val isImage: Boolean = false) {
+    private enum class Target(
+        val maxBytes: Int = 4 * 1024 * 1024,
+        val isImage: Boolean = false,
+        val accept: String = if (isImage) "image/*" else "application/json",
+    ) {
         Identity, Libraries, Listing, Content, Progress,
         Cover(8 * 1024 * 1024, true), Page(24 * 1024 * 1024, true),
+        EpubManifest(accept = "application/webpub+json, application/json"),
+        EpubProgression(accept = "application/vnd.readium.progression+json, application/json"),
+        EpubPositions(8 * 1024 * 1024, accept = "application/vnd.readium.position-list+json, application/json"),
+        EpubResource(24 * 1024 * 1024, accept = "*/*"),
     }
 
     private fun statusError(status: Int, target: Target): KomgaException {
@@ -340,6 +410,7 @@ class KomgaClient(credentials: KomgaCredentials) {
                 Target.Identity -> "Komga 拒绝了这次登录。请检查账号权限。"
                 Target.Libraries -> "账号已验证。请检查这个账号的漫画库访问权限。"
                 Target.Page -> "Komga 拒绝读取页图。请检查账号的在线阅读权限。"
+                Target.EpubManifest, Target.EpubResource -> "Komga 拒绝读取 EPUB。请检查账号的在线阅读权限。"
                 else -> "Komga 拒绝访问这项内容。请检查账号的漫画库权限。"
             }
             400, 422 -> when (target) {
@@ -455,23 +526,26 @@ private fun JSONObject.toBook(): KomgaBook {
     val hash = text("fileHash")
     val modified = text("fileLastModified")
     val revision = if (hash.isEmpty() && modified.isEmpty()) null else JSONArray().put(hash).put(modified).put(optLong("sizeBytes", -1)).toString()
+    val isEpub = media.text("mediaType").equals("application/epub+zip", ignoreCase = true) ||
+        media.text("mediaProfile").equals("EPUB", ignoreCase = true)
+    val epubDivinaCompatible = media.optBoolean("epubDivinaCompatible")
     return KomgaBook(
         id = identifier("id"),
         seriesId = identifier("seriesId"),
         title = metadata.text("title").ifEmpty { text("name") }.ifEmpty { invalidResponse() },
         pageCount = media.optInt("pagesCount").coerceAtLeast(0),
-        progress = progress(),
+        progress = progress(acceptPageZero = isEpub && !epubDivinaCompatible),
         revision = revision,
-        isEpub = media.text("mediaType").equals("application/epub+zip", ignoreCase = true) ||
-            media.text("mediaProfile").equals("EPUB", ignoreCase = true),
+        isEpub = isEpub,
+        epubDivinaCompatible = epubDivinaCompatible,
     )
 }
 
-private fun JSONObject.progress(): KomgaProgress? {
+private fun JSONObject.progress(acceptPageZero: Boolean = false): KomgaProgress? {
     val value = optJSONObject("readProgress") ?: return null
     val page = value.optInt("page", -1)
     val completed = value.optBoolean("completed")
-    if (page < 1 && !completed) return null
+    if (!completed && page < (if (acceptPageZero) 0 else 1)) return null
     return KomgaProgress(page.coerceAtLeast(1), completed,
         value.text("readDate").ifEmpty { value.text("lastModified") }.ifEmpty { null })
 }

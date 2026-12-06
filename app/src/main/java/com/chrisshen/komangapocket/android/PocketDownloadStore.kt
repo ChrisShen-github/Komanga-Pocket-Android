@@ -23,7 +23,8 @@ internal class PocketDownloadPageFailure(message: String, val damaged: PocketDow
 
 internal fun KomgaBook.matchesPageVersion(other: KomgaBook): Boolean =
     id == other.id && seriesId == other.seriesId && pageCount == other.pageCount &&
-        revision != null && revision == other.revision && !isEpub && !other.isEpub
+        revision != null && revision == other.revision && isEpub == other.isEpub &&
+        canReadImages && other.canReadImages
 
 internal data class PocketDownload(
     val series: KomgaSeries,
@@ -65,7 +66,7 @@ internal class PocketDownloadStore(context: Context) {
         book: KomgaBook,
         replaceOutdated: Boolean,
     ): PocketDownload = operation {
-        if (book.seriesId != series.id || book.isEpub || book.pageCount !in 1..MaxPages || book.revision == null) {
+        if (book.seriesId != series.id || !book.canReadImages || book.pageCount > MaxPages || book.revision == null) {
             throw IOException("Komga 没有提供可校验的章节版本。")
         }
         val folder = chapterDirectory(scope, book.id)
@@ -184,7 +185,7 @@ internal class PocketDownloadStore(context: Context) {
         val json = manifest(folder).readPocketJson() ?: return null
         val book = json.getJSONObject("chapter").localBook()
         val generation = json.getString("generation")
-        if (json.getInt("format") != Format || book.pageCount !in 1..MaxPages ||
+        if (json.getInt("format") != Format || !book.canReadImages || book.pageCount > MaxPages ||
             book.revision == null || runCatching { UUID.fromString(generation) }.isFailure
         ) throw IOException("下载清单格式无效。")
         val pages = json.getJSONArray("pages").localObjects().associate {

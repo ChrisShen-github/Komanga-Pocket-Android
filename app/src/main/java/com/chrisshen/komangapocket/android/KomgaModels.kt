@@ -38,6 +38,10 @@ data class KomgaBook(
     val progress: KomgaProgress?,
     val revision: String?,
     val isEpub: Boolean,
-)
+    val epubDivinaCompatible: Boolean = false,
+) {
+    val canReadImages: Boolean get() = pageCount > 0 && (!isEpub || epubDivinaCompatible)
+    val isTextEpub: Boolean get() = isEpub && !epubDivinaCompatible
+}
 
 data class KomgaSeriesPage(val items: List<KomgaSeries>, val total: Int, val nextPage: Int?)

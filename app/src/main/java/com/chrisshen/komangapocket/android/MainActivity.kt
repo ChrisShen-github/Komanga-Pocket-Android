@@ -214,6 +214,7 @@ private fun PocketApp(model: PocketModel? = null, settings: PocketSettings? = mo
         PocketDetailData(it, PocketLoad.Ready(DemoCatalog.chapters(it.id, demoPage)))
     }
     val reading = model?.reading
+    val epubReading = model?.epubReading
     val demoChapter = if (demo) DemoCatalog.chapters("rain", demoPage).firstOrNull { it.id == demoChapterId } else null
     val routeScope = if (demo) "demo" else online?.scope ?: model?.savedServer?.scope ?: "offline"
     val cachedCatalog = model?.cachedCatalog?.takeIf { cached ->
@@ -224,7 +225,7 @@ private fun PocketApp(model: PocketModel? = null, settings: PocketSettings? = mo
     var collectionName by rememberSaveable(routeScope) { mutableStateOf("") }
     val collection = collectionId?.takeIf { selectedTab == PocketTab.Home && online != null }
         ?.let { KomgaCollection(it, collectionName) }
-    val readerActive = reading != null || demoChapter != null
+    val readerActive = reading != null || epubReading != null || demoChapter != null
     val lightChrome = colors.background.luminance() > 0.5f
     val focus = LocalFocusManager.current
     val keyboard = LocalSoftwareKeyboardController.current
@@ -277,10 +278,11 @@ private fun PocketApp(model: PocketModel? = null, settings: PocketSettings? = mo
         }
     }
 
-    BackHandler(!showingForm && !favoritesOpen && (reading != null || demoChapter != null || detail != null || collection != null ||
+    BackHandler(!showingForm && !favoritesOpen && (readerActive || detail != null || collection != null ||
         model?.openingReader == true || selectedTab != PocketTab.Home || demo && model != null)) {
         when {
             reading != null -> model.closeReader()
+            epubReading != null -> model.closeReader()
             demoChapter != null -> demoChapterId = null
             model?.openingReader == true -> model.cancelOpeningReader()
             detail != null -> closeDetail()
@@ -292,6 +294,23 @@ private fun PocketApp(model: PocketModel? = null, settings: PocketSettings? = mo
     }
 
     if (model != null) PocketConnectionDialogs(model)
+
+    if (epubReading != null) {
+        key(epubReading) {
+            PocketReaderEntrance {
+                PocketEpubReader(
+                    title = epubReading.chapter.title,
+                    publication = epubReading.publication,
+                    initialLocation = epubReading.resume.location,
+                    recordInitialProgress = epubReading.resume.recordInitialProgress,
+                    loadResource = { model.loadEpubResource(epubReading, it) },
+                    onLocationChanged = { model.markEpubLocation(epubReading, it) },
+                    onBack = model::closeReader,
+                )
+            }
+        }
+        return
+    }
 
     if (reading != null) {
         LaunchedEffect(reading, online) { model.loadReaderChapters(reading) }
@@ -669,8 +688,12 @@ private fun PocketHome(
     val data = (state as? PocketLoad.Ready<PocketHomeData>)?.value
     online?.readingRevision
     val resumes = (localResumes + data?.resume.orEmpty()).map { entry ->
-        entry.copy(chapter = entry.chapter.copy(progress = online?.sync?.current(entry.chapter) ?: entry.chapter.progress))
-    }.filter { it.chapter.progress?.let { progress -> !progress.completed && progress.page > 0 } == true }
+        val chapter = entry.chapter
+        if (chapter.canReadImages) entry.copy(chapter = chapter.copy(progress = online?.sync?.current(chapter) ?: chapter.progress))
+        else entry
+    }.filter { entry ->
+        entry.chapter.progress?.let { !it.completed && (entry.chapter.isTextEpub || it.page > 0) } == true
+    }
         .distinctBy { it.series.id }.take(6)
     val resume = resumes.firstOrNull()
     PocketRefresh(Modifier.widthIn(max = PocketMetrics.homeMax).fillMaxSize(), refreshing, onRefresh) {
@@ -758,7 +781,7 @@ private fun FeaturedCover(book: KomgaSeries, modifier: Modifier, onClick: () -> 
 @Composable
 private fun FinishHero(resume: PocketResume, openingReader: Boolean, onResume: () -> Unit) {
     val colors = MaterialTheme.colorScheme
-    val page = resume.chapter.progress?.page?.coerceIn(1, resume.chapter.pageCount) ?: 1
+    val chapter = resume.chapter
     val interactions = remember { MutableInteractionSource() }
     Column(verticalArrangement = Arrangement.spacedBy(PocketMetrics.xs)) {
         Row(horizontalArrangement = Arrangement.spacedBy(PocketMetrics.xxs), verticalAlignment = Alignment.CenterVertically) {
@@ -766,12 +789,17 @@ private fun FinishHero(resume: PocketResume, openingReader: Boolean, onResume: (
             Text("阅读中", style = MaterialTheme.typography.labelMedium, color = colors.primary)
         }
         Text(resume.series.title, style = MaterialTheme.typography.headlineSmall)
-        Text(resume.chapter.title, color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
-        LinearProgressIndicator(
-            progress = { page.toFloat() / resume.chapter.pageCount }, modifier = Modifier.fillMaxWidth().height(PocketMetrics.xxs),
-            trackColor = colors.outlineVariant, drawStopIndicator = {}, gapSize = 0.dp,
-        )
-        Text("第 $page 页 / 共 ${resume.chapter.pageCount} 页", color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
+        Text(chapter.title, color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
+        if (chapter.canReadImages) {
+            val page = chapter.progress?.page?.coerceIn(1, chapter.pageCount) ?: 1
+            LinearProgressIndicator(
+                progress = { page.toFloat() / chapter.pageCount }, modifier = Modifier.fillMaxWidth().height(PocketMetrics.xxs),
+                trackColor = colors.outlineVariant, drawStopIndicator = {}, gapSize = 0.dp,
+            )
+            Text("第 $page 页 / 共 ${chapter.pageCount} 页", color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
+        } else if (chapter.isTextEpub) {
+            Text("EPUB", color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
+        }
         Button(onClick = onResume, enabled = !openingReader, shape = MaterialTheme.shapes.medium,
             modifier = Modifier.heightIn(min = PocketMetrics.touch).pocketPress(interactions),
             interactionSource = interactions,
@@ -1469,14 +1497,16 @@ private fun PocketDetail(
     val online = LocalPocketOnline.current
     online?.readingRevision
     val chapters = (detail.chapters as? PocketLoad.Ready<List<KomgaBook>>)?.value.orEmpty().map {
-        it.copy(progress = online?.sync?.current(it) ?: it.progress)
+        if (it.canReadImages) it.copy(progress = online?.sync?.current(it) ?: it.progress) else it
     }
     val downloaded = downloads?.items.orEmpty().associateBy(PocketDownload::id)
     fun canOpen(chapter: KomgaBook): Boolean = !offline || downloaded[chapter.id]?.let {
         it.complete && !it.outdated && it.matches(chapter)
     } == true
-    val readable = chapters.filter { it.pageCount > 0 && !it.isEpub && canOpen(it) }
-    val recent = readable.firstOrNull { it.progress?.let { position -> !position.completed && position.page > 0 } == true }
+    val readable = chapters.filter { (it.canReadImages || it.isTextEpub) && canOpen(it) }
+    val recent = readable.firstOrNull { chapter ->
+        chapter.progress?.let { !it.completed && (chapter.isTextEpub || it.page > 0) } == true
+    }
     val unread = readable.firstOrNull { it.progress?.completed != true }
     val target = recent ?: unread ?: readable.firstOrNull()
     val cta = when {
@@ -1602,7 +1632,7 @@ private fun PocketDetail(
                     val failed = downloads?.failures?.containsKey(chapter.id) == true
                     val stale = entry != null && chapter.revision != null && !entry.matches(chapter)
                     val label = entry?.let { downloadStatus(if (stale) it.copy(outdated = true) else it, transferring, failed) }
-                    val canDownload = !chapter.isEpub && chapter.pageCount > 0 && chapter.revision != null && (canRefresh || entry != null)
+                    val canDownload = chapter.canReadImages && chapter.revision != null && (canRefresh || entry != null)
                     val downloadAction: (@Composable () -> Unit)? = if (canDownload && downloads != null) {
                         { ChapterDownloadAction(downloads, book, chapter, entry, transferring, failed, stale, canRefresh, onDownloads) }
                     } else null
@@ -1710,13 +1740,13 @@ private fun ChapterRow(
     downloadState: String?, downloadFailed: Boolean, downloadAction: (@Composable () -> Unit)?, onRead: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
-    val canRead = !chapter.isEpub && chapter.pageCount > 0
+    val canRead = chapter.canReadImages || chapter.isTextEpub
     val interactions = remember { MutableInteractionSource() }
     val progress = chapter.progress
     val status = when {
-        chapter.isEpub -> "EPUB · 暂不支持"
-        chapter.pageCount < 1 -> "暂无页图"
+        !canRead -> "暂无页图"
         progress?.completed == true -> "已读"
+        chapter.isTextEpub && progress != null -> "阅读中"
         progress != null && progress.page > 0 -> "已读至第 ${progress.page} 页"
         else -> "未读"
     }
@@ -1739,8 +1769,11 @@ private fun ChapterRow(
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(PocketMetrics.xxs)) {
             Text(chapter.title, style = MaterialTheme.typography.titleMedium)
             FlowRow(horizontalArrangement = Arrangement.spacedBy(PocketMetrics.xs)) {
-                if (canRead) Text("${chapter.pageCount} 页",
+                if (chapter.canReadImages) Text("${chapter.pageCount} 页",
                     style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                    color = colors.onSurfaceVariant)
+                if (chapter.isTextEpub) Text("EPUB",
+                    style = MaterialTheme.typography.bodySmall,
                     color = colors.onSurfaceVariant)
                 Text(status, style = MaterialTheme.typography.bodySmall,
                     color = if (current) colors.primary else colors.onSurfaceVariant)

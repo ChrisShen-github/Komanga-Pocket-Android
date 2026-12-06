@@ -58,11 +58,13 @@ internal fun JSONObject.localBook(): KomgaBook = KomgaBook(
     },
     revision = optionalString("revision"),
     isEpub = optBoolean("isEpub"),
+    epubDivinaCompatible = optBoolean("epubDivinaCompatible"),
 )
 
 internal fun KomgaBook.localJson(): JSONObject = JSONObject()
     .put("id", id).put("seriesId", seriesId).put("title", title).put("pageCount", pageCount)
     .put("revision", revision).put("isEpub", isEpub)
+    .put("epubDivinaCompatible", epubDivinaCompatible)
     .put("progress", progress?.let {
         JSONObject().put("page", it.page).put("completed", it.completed).put("readDate", it.readDate)
     })

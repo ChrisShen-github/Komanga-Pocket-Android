@@ -58,11 +58,18 @@ internal class PocketReading(
     var chapters by mutableStateOf(chapters)
 
     fun adjacentChapter(offset: Int): KomgaBook? {
-        val readable = chapters.filter { it.pageCount > 0 && !it.isEpub }
+        val readable = chapters.filter { it.canReadImages || it.isTextEpub }
         val current = readable.indexOfFirst { it.id == chapter.id }
         return if (current >= 0) readable.getOrNull(current + offset) else null
     }
 }
+
+internal class PocketEpubReading(
+    val session: PocketOnline,
+    val chapter: KomgaBook,
+    val publication: EpubPublication,
+    val resume: PocketEpubResume,
+)
 
 internal class PocketCatalogList(
     private val client: KomgaClient,
@@ -115,6 +122,7 @@ internal class PocketOnline(
     val scope = KomgaReadingSync.scope(client.address, connection.identity.id)
     val images = PocketImages(context, scope, client)
     val sync = KomgaReadingSync(context, scope, client)
+    val epubProgress = PocketEpubProgress(context, scope, client)
     var catalogIndex by mutableStateOf(PocketCatalogIndex(client))
         private set
     var readingRevision by mutableIntStateOf(0)
@@ -152,6 +160,7 @@ internal class PocketModel(private val app: Application) : AndroidViewModel(app)
     private var detailJob: Job? = null
     private var openingJob: Job? = null
     private var scheduledSync: Job? = null
+    private var scheduledEpubSync: Job? = null
     private var openingGeneration = 0L
 
     var online by mutableStateOf<PocketOnline?>(null)
@@ -175,6 +184,8 @@ internal class PocketModel(private val app: Application) : AndroidViewModel(app)
     var detail by mutableStateOf<PocketDetailData?>(null)
         private set
     var reading by mutableStateOf<PocketReading?>(null)
+        private set
+    var epubReading by mutableStateOf<PocketEpubReading?>(null)
         private set
     var openingReader by mutableStateOf(false)
         private set
@@ -297,8 +308,11 @@ internal class PocketModel(private val app: Application) : AndroidViewModel(app)
         homeRefreshing = false
         scheduledSync?.cancel()
         scheduledSync = null
+        scheduledEpubSync?.cancel()
+        scheduledEpubSync = null
         closeDetail()
         reading = null
+        epubReading = null
         online = session
         home = PocketLoad.Loading
         syncPending = false
@@ -336,6 +350,7 @@ internal class PocketModel(private val app: Application) : AndroidViewModel(app)
         for (purge in listOf<suspend () -> Unit>(
             { downloads.forget(serverScope) }, { localCollection.forget(serverScope) },
             { KomgaReadingSync.discard(app, serverScope) },
+            { PocketEpubProgress.discard(app, serverScope) },
             { PocketImages.clear(app, serverScope) },
             { catalogCache.clear(serverScope) },
             { chapterCache.clear(serverScope) },
@@ -413,7 +428,7 @@ internal class PocketModel(private val app: Application) : AndroidViewModel(app)
 
     private suspend fun serverResume(session: PocketOnline): List<PocketResume> = coroutineScope {
         val chapters = optionalHomeFeed { session.client.recentlyRead() }.orEmpty()
-            .filter { it.pageCount > 0 && !it.isEpub }.distinctBy(KomgaBook::seriesId).take(6)
+            .filter { it.canReadImages || it.isTextEpub }.distinctBy(KomgaBook::seriesId).take(6)
         chapters.map { chapter ->
             async {
                 optionalHomeFeed { PocketResume(session.client.series(chapter.seriesId), chapter) }
@@ -542,16 +557,25 @@ internal class PocketModel(private val app: Application) : AndroidViewModel(app)
         chapters: List<KomgaBook> = knownReaderChapters(series.id),
     ) {
         val session = online ?: return
-        if (openingReader || chapter.pageCount < 1 || chapter.isEpub) return
+        if (openingReader || !chapter.canReadImages && !chapter.isTextEpub) return
         val generation = ++openingGeneration
         openingReader = true
         openingJob = viewModelScope.launch {
             try {
                 val savedDownload = downloads.downloadForReader(session.scope, chapter.id)
-                val selected = if (refreshChapter || savedDownload != null) {
+                val selected = if (refreshChapter || savedDownload != null || chapter.isEpub) {
                     session.client.book(chapter.id)
                 } else chapter
-                require(selected.seriesId == series.id && !selected.isEpub && selected.pageCount > 0)
+                require(selected.seriesId == series.id)
+                if (selected.isTextEpub) {
+                    val publication = session.client.epubManifest(selected.id)
+                    val resume = session.epubProgress.resume(selected)
+                    if (online === session && generation == openingGeneration) {
+                        showEpubReader(PocketEpubReading(session, selected, publication, resume))
+                    }
+                    return@launch
+                }
+                require(selected.canReadImages)
                 if (savedDownload != null && !savedDownload.outdated && selected.revision != null && !savedDownload.matches(selected)) {
                     downloads.markVersionChanged(session.scope, savedDownload)
                 }
@@ -653,8 +677,38 @@ internal class PocketModel(private val app: Application) : AndroidViewModel(app)
 
     private fun showReader(next: PocketReading) {
         val previous = reading
+        val previousEpub = epubReading
+        epubReading = null
         reading = next
         if (previous != null) flushReader(previous, refreshHome = false)
+        if (previousEpub != null) flushEpubReader(previousEpub, refreshHome = false)
+    }
+
+    private fun showEpubReader(next: PocketEpubReading) {
+        val previous = reading
+        val previousEpub = epubReading
+        reading = null
+        epubReading = next
+        if (previous != null) flushReader(previous, refreshHome = false)
+        if (previousEpub != null) flushEpubReader(previousEpub, refreshHome = false)
+    }
+
+    suspend fun loadEpubResource(request: PocketEpubReading, href: String): EpubResource {
+        if (epubReading !== request || online !== request.session) throw CancellationException("EPUB reader closed")
+        val resource = request.session.client.epubResource(request.chapter.id, href)
+        if (epubReading !== request || online !== request.session) throw CancellationException("EPUB reader closed")
+        return resource
+    }
+
+    fun markEpubLocation(request: PocketEpubReading, location: EpubLocation) {
+        if (epubReading !== request || online !== request.session) return
+        request.session.epubProgress.record(request.chapter, location)
+        if (scheduledEpubSync?.isActive != true) {
+            scheduledEpubSync = viewModelScope.launch {
+                delay(15_000)
+                request.session.epubProgress.flush(request.chapter.id)
+            }
+        }
     }
 
     fun cancelOpeningReader() {
@@ -664,10 +718,28 @@ internal class PocketModel(private val app: Application) : AndroidViewModel(app)
     }
 
     fun closeReader() {
-        val previous = reading ?: return
+        val previous = reading
+        val previousEpub = epubReading
+        if (previous == null && previousEpub == null) return
         cancelOpeningReader()
         reading = null
-        flushReader(previous, refreshHome = true)
+        epubReading = null
+        if (previous != null) flushReader(previous, refreshHome = true)
+        if (previousEpub != null) flushEpubReader(previousEpub, refreshHome = true)
+    }
+
+    private fun flushEpubReader(previous: PocketEpubReading, refreshHome: Boolean) {
+        scheduledEpubSync?.cancel()
+        scheduledEpubSync = null
+        viewModelScope.launch {
+            if (online !== previous.session) return@launch
+            previous.session.epubProgress.flush(previous.chapter.id)
+            if (refreshHome && online === previous.session) {
+                homeJob?.cancel()
+                homeJob = null
+                reloadHome()
+            }
+        }
     }
 
     private fun flushReader(previous: PocketReading, refreshHome: Boolean) {
@@ -722,6 +794,7 @@ internal class PocketModel(private val app: Application) : AndroidViewModel(app)
     fun flushProgress() {
         val session = online ?: return
         viewModelScope.launch { sync(session) }
+        viewModelScope.launch { session.epubProgress.flush() }
     }
 
     fun readerSyncStatus(request: PocketReading): String? {
@@ -741,7 +814,7 @@ internal class PocketModel(private val app: Application) : AndroidViewModel(app)
         }
         downloads.resumeQueued()
         flushProgress()
-        if (reading == null) reloadHome()
+        if (reading == null && epubReading == null) reloadHome()
     }
 
     override fun onCleared() {
