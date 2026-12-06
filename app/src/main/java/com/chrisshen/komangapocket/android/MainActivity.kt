@@ -301,6 +301,7 @@ private fun PocketApp(model: PocketModel? = null, settings: PocketSettings? = mo
                 PocketEpubReader(
                     title = epubReading.chapter.title,
                     publication = epubReading.publication,
+                    settings = model.settings,
                     initialLocation = epubReading.resume.location,
                     recordInitialProgress = epubReading.resume.recordInitialProgress,
                     loadResource = { model.loadEpubResource(epubReading, it) },

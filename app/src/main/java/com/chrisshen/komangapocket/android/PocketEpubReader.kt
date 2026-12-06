@@ -35,6 +35,8 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.List
+import androidx.compose.material.icons.filled.AutoStories
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.FormatSize
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -80,6 +82,7 @@ private const val EpubReaderHost = "reader.epub.invalid"
 private const val EpubScrollSettleMillis = 250L
 private val EpubHtmlTypes = setOf("text/html", "application/xhtml+xml")
 private val EpubHeadTag = Regex("<head(?:\\s[^>]*)?>", RegexOption.IGNORE_CASE)
+private val EpubHeadEndTag = Regex("</head\\s*>", RegexOption.IGNORE_CASE)
 private val EpubHtmlTag = Regex("<html(?:\\s[^>]*)?>", RegexOption.IGNORE_CASE)
 private val EpubCharset = Regex("encoding\\s*=\\s*[\"']([a-z0-9._-]+)[\"']", RegexOption.IGNORE_CASE)
 
@@ -114,6 +117,7 @@ private enum class EpubDocumentState { Loading, Ready, Failed, RendererFailed }
 internal fun PocketEpubReader(
     title: String,
     publication: EpubPublication,
+    settings: PocketSettings,
     initialLocation: EpubLocation?,
     loadResource: suspend (String) -> EpubResource,
     onLocationChanged: (EpubLocation) -> Unit,
@@ -144,7 +148,11 @@ internal fun PocketEpubReader(
     var textZoom by rememberSaveable { mutableIntStateOf(100) }
     var showingToc by rememberSaveable { mutableStateOf(false) }
     var showingTextSize by remember { mutableStateOf(false) }
+    var showingModes by remember { mutableStateOf(false) }
     var reader by remember { mutableStateOf<EpubWebView?>(null) }
+    var curlHost by remember { mutableStateOf<PocketEpubCurlHost?>(null) }
+    var page by remember { mutableStateOf<PocketEpubCurlPosition?>(null) }
+    val paged = settings.epubPageCurl
     val showSize = (textZoom * LocalDensity.current.fontScale).roundToInt().coerceIn(70, 400)
     val currentIndex = order.sectionIndex(navigation.location.href).coerceAtLeast(0)
     val sectionTitle = order[currentIndex].title.ifBlank { "第 ${currentIndex + 1} 节" }
@@ -157,9 +165,32 @@ internal fun PocketEpubReader(
     fun openLocation(location: EpubLocation) {
         if (order.sectionIndex(location.href) < 0) return
         reader?.flushProgress()
+        page = null
         navigation = EpubNavigation(location, navigation.generation + 1, recordOnLoad = true)
     }
-    BackHandler(enabled = !showingToc && !showingTextSize, onBack = close)
+    fun changeSection(direction: Int) {
+        val link = order.getOrNull(currentIndex + direction) ?: return
+        val location = link.location()
+        openLocation(if (paged && direction < 0) location.copy(progression = 1.0) else location)
+    }
+    fun changeMode(newPaged: Boolean) {
+        showingModes = false
+        if (newPaged == paged) return
+        reader?.flushProgress()
+        page = null
+        settings.updateEpubPageCurl(newPaged)
+        navigation = EpubNavigation(lastPosition, navigation.generation + 1)
+    }
+    fun canTurn(direction: Int): Boolean {
+        val position = page
+        if (paged && position == null) return false
+        if (paged && position != null && position.page + direction in 0 until position.pageCount) return true
+        return currentIndex + direction in order.indices
+    }
+    fun turn(direction: Int) {
+        if (paged) curlHost?.turn(direction) else changeSection(direction)
+    }
+    BackHandler(enabled = !showingToc && !showingTextSize && !showingModes, onBack = close)
 
     Scaffold(
         containerColor = colors.background,
@@ -178,6 +209,17 @@ internal fun PocketEpubReader(
                 },
                 actions = {
                     IconButton(onClick = { showingToc = true }) { Icon(Icons.AutoMirrored.Filled.List, "目录") }
+                    Box {
+                        IconButton(onClick = { showingModes = true }) { Icon(Icons.Filled.AutoStories, "翻页方式") }
+                        DropdownMenu(expanded = showingModes, onDismissRequest = { showingModes = false }) {
+                            DropdownMenuItem(text = { Text("纸张卷页") },
+                                leadingIcon = { if (paged) Icon(Icons.Filled.Check, "已选") },
+                                onClick = { changeMode(true) })
+                            DropdownMenuItem(text = { Text("连续滚动") },
+                                leadingIcon = { if (!paged) Icon(Icons.Filled.Check, "已选") },
+                                onClick = { changeMode(false) })
+                        }
+                    }
                     Box {
                         IconButton(onClick = { showingTextSize = true }) { Icon(Icons.Filled.FormatSize, "字号") }
                         DropdownMenu(expanded = showingTextSize, onDismissRequest = { showingTextSize = false }) {
@@ -200,12 +242,17 @@ internal fun PocketEpubReader(
                 ), contentAlignment = Alignment.Center) {
                     Row(Modifier.widthIn(max = PocketMetrics.homeMax).fillMaxWidth().padding(horizontal = PocketMetrics.sm),
                         horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                        TextButton(enabled = currentIndex > 0,
-                            onClick = { openLocation(order[currentIndex - 1].location()) }) { Text("上一节") }
-                        Text("${currentIndex + 1} / ${order.size}", style = MaterialTheme.typography.labelMedium,
+                        TextButton(enabled = canTurn(-1), onClick = { turn(-1) }) {
+                            Text(if (paged) "上一页" else "上一节")
+                        }
+                        val position = page
+                        val count = if (paged && position != null) "${position.page + 1} / ${position.pageCount} 页"
+                            else "${currentIndex + 1} / ${order.size}"
+                        Text(count, style = MaterialTheme.typography.labelMedium,
                             color = colors.onSurfaceVariant)
-                        TextButton(enabled = currentIndex < order.lastIndex,
-                            onClick = { openLocation(order[currentIndex + 1].location()) }) { Text("下一节") }
+                        TextButton(enabled = canTurn(1), onClick = { turn(1) }) {
+                            Text(if (paged) "下一页" else "下一节")
+                        }
                     }
                 }
             }
@@ -213,14 +260,15 @@ internal fun PocketEpubReader(
     ) { padding ->
         Box(Modifier.fillMaxSize().padding(padding), contentAlignment = Alignment.Center) {
             val request = navigation
-            key(request.generation) {
+            key(request.generation, paged) {
                 var state by remember { mutableStateOf(EpubDocumentState.Loading) }
                 if (state != EpubDocumentState.RendererFailed) AndroidView(
                     modifier = Modifier.widthIn(max = PocketMetrics.homeMax).fillMaxWidth().fillMaxHeight(),
                     factory = { context ->
-                        EpubWebView(
-                            context, request, appearance, { href -> currentLoadResource(href) },
+                        val web = EpubWebView(
+                            context, request, appearance, paged, { href -> currentLoadResource(href) },
                             onState = { state = it },
+                            onPage = { page = it },
                             onPosition = { position, report ->
                                 hasShownSection = true
                                 lastPosition = position
@@ -230,16 +278,30 @@ internal fun PocketEpubReader(
                                 val section = order.getOrNull(order.sectionIndex(href))
                                 if (section != null) openLocation(section.location().copy(fragment = fragment))
                             },
-                        ).also {
-                            reader = it
-                            it.setReaderTextZoom(showSize)
-                            it.open()
-                        }
+                        )
+                        reader = web
+                        val host = PocketEpubCurlHost(
+                            context, web, colors.background.toArgb(),
+                            position = web::curlPosition,
+                            previewPage = web::previewPage,
+                            afterDrawReady = web::afterDrawReady,
+                            commitPage = web::commitPage,
+                            canChangeSection = { direction -> currentIndex + direction in order.indices },
+                            changeSection = ::changeSection,
+                        )
+                        curlHost = host
+                        web.requestPageTurn = host::turn
+                        web.setReaderTextZoom(showSize)
+                        web.open()
+                        host
                     },
-                    update = { it.setReaderTextZoom(showSize) },
+                    update = { (it.content as EpubWebView).setReaderTextZoom(showSize) },
                     onRelease = {
-                        if (reader === it) reader = null
+                        val web = it.content as EpubWebView
+                        if (reader === web) reader = null
+                        if (curlHost === it) curlHost = null
                         it.release()
+                        web.release()
                     },
                 )
                 when (state) {
@@ -298,8 +360,7 @@ private fun EpubLink.location(): EpubLocation =
     EpubLocation(href.substringBefore('#'), 0.0, href.fragment(), type, title.ifBlank { null })
 
 private data class EpubColors(val paper: Color, val ink: Color, val link: Color) {
-    val style: String
-        get() = """
+    fun style(paged: Boolean): String = """
             <meta name="viewport" content="width=device-width, initial-scale=1" />
             <style>
             :root { color-scheme: ${if (paper.luminance() < 0.5f) "dark" else "light"}; }
@@ -307,13 +368,14 @@ private data class EpubColors(val paper: Color, val ink: Color, val link: Color)
             body { margin: ${PocketMetrics.gutter.value}px !important; overflow-wrap: anywhere; }
             a { color: ${link.cssHex()}; }
             img, svg, video { max-width: 100%; }
+            ${if (paged) pocketEpubPagedCss else ""}
             </style>
         """.trimIndent()
 }
 
 private fun Color.cssHex(): String = "#${(toArgb() and 0xffffff).toString(16).padStart(6, '0')}"
 
-private fun epubHtml(resource: EpubResource, colors: EpubColors): ByteArray {
+private fun epubHtml(resource: EpubResource, colors: EpubColors, paged: Boolean): ByteArray {
     val mediaCharset = resource.mediaType.split(';').drop(1).firstNotNullOfOrNull {
         val parameter = it.split('=', limit = 2)
         parameter.getOrNull(1)?.trim()?.trim('"', '\'')?.takeIf { _ ->
@@ -331,12 +393,15 @@ private fun epubHtml(resource: EpubResource, colors: EpubColors): ByteArray {
     val charset = if (possibleUtf16) Charsets.UTF_16 else
         charsetName?.let { runCatching { Charset.forName(it) }.getOrNull() } ?: Charsets.UTF_8
     val html = bytes.toString(charset).removePrefix("\uFEFF")
+    val style = colors.style(paged)
+    val headEnd = EpubHeadEndTag.find(html)
     val head = EpubHeadTag.find(html)
     val document = EpubHtmlTag.find(html)
     return when {
-        head != null -> html.replaceRange(head.range.last + 1, head.range.last + 1, colors.style)
-        document != null -> html.replaceRange(document.range.last + 1, document.range.last + 1, "<head>${colors.style}</head>")
-        else -> "<!doctype html><html><head>${colors.style}</head><body>$html</body></html>"
+        headEnd != null -> html.replaceRange(headEnd.range.first, headEnd.range.first, style)
+        head != null -> html.replaceRange(head.range.last + 1, head.range.last + 1, style)
+        document != null -> html.replaceRange(document.range.last + 1, document.range.last + 1, "<head>$style</head>")
+        else -> "<!doctype html><html><head>$style</head><body>$html</body></html>"
     }.toByteArray(Charsets.UTF_8)
 }
 
@@ -346,8 +411,10 @@ private class EpubWebView(
     context: Context,
     private val navigation: EpubNavigation,
     private val colors: EpubColors,
+    private val paged: Boolean,
     private val loadResource: suspend (String) -> EpubResource,
     private val onState: (EpubDocumentState) -> Unit,
+    private val onPage: (PocketEpubCurlPosition?) -> Unit,
     private val onPosition: (EpubLocation, Boolean) -> Unit,
     private val onLink: (String, String?) -> Unit,
 ) : WebView(context) {
@@ -361,11 +428,18 @@ private class EpubWebView(
     private var released = false
     private var rendererGone = false
     private var restoreId = 0L
+    private var drawId = 0L
     private var lastProgress = navigation.location.progression.takeIf(Double::isFinite)?.coerceIn(0.0, 1.0) ?: 0.0
     private val reportScroll = Runnable { flushProgress() }
+    var requestPageTurn: ((Int) -> Unit)? = null
 
     init {
         setBackgroundColor(colors.paper.toArgb())
+        if (paged) {
+            isHorizontalScrollBarEnabled = false
+            isVerticalScrollBarEnabled = false
+            overScrollMode = OVER_SCROLL_NEVER
+        }
         with(settings) {
             javaScriptEnabled = false
             allowFileAccess = false
@@ -376,6 +450,7 @@ private class EpubWebView(
             cacheMode = WebSettings.LOAD_NO_CACHE
             useWideViewPort = true
             loadWithOverviewMode = false
+            if (paged) setSupportZoom(false)
         }
         webViewClient = object : WebViewClient() {
             override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
@@ -395,7 +470,7 @@ private class EpubWebView(
                     }
                     val charset = if (document) "UTF-8" else resource.mediaType.substringAfter("charset=", "")
                         .substringBefore(';').trim().trim('"', '\'').ifEmpty { null }
-                    val bytes = if (document) epubHtml(resource, colors) else resource.bytes
+                    val bytes = if (document) epubHtml(resource, colors, paged) else resource.bytes
                     WebResourceResponse(if (document) "text/html" else mimeType, charset, 200, "OK",
                         EpubHeaders, bytes.inputStream())
                 } catch (_: CancellationException) {
@@ -418,6 +493,7 @@ private class EpubWebView(
                 restore(lastProgress, preserveFragment = lastProgress == 0.0 && navigation.location.fragment != null) {
                     ready = true
                     onState(EpubDocumentState.Ready)
+                    onPage(curlPosition())
                     onPosition(navigation.location.copy(progression = lastProgress), navigation.recordOnLoad)
                 }
             }
@@ -453,6 +529,35 @@ private class EpubWebView(
         if (ready) restore(lastProgress)
     }
 
+    fun curlPosition(): PocketEpubCurlPosition? {
+        if (!paged || !ready || restoring || failed || released || width == 0) return null
+        val layout = horizontalLayout
+        return PocketEpubCurlPosition(layout.pageAtX(scrollX), layout.pageCount)
+    }
+
+    fun previewPage(page: Int) {
+        if (!paged || failed || released) return
+        scrollTo(horizontalLayout.xForPage(page), 0)
+    }
+
+    fun afterDrawReady(action: () -> Unit) {
+        if (released || failed) return
+        postVisualStateCallback(++drawId, object : VisualStateCallback() {
+            override fun onComplete(id: Long) {
+                if (!released && !failed) action()
+            }
+        })
+    }
+
+    fun commitPage(page: Int) {
+        if (curlPosition() == null) return
+        val layout = horizontalLayout
+        previewPage(page)
+        lastProgress = layout.progressAtX(scrollX)
+        onPage(curlPosition())
+        onPosition(navigation.location.copy(progression = lastProgress, fragment = null), true)
+    }
+
     private fun restore(progression: Double, preserveFragment: Boolean = false, onRestored: () -> Unit = {}) {
         restoring = true
         interacted = false
@@ -461,9 +566,15 @@ private class EpubWebView(
             override fun onComplete(id: Long) {
                 post {
                     if (released || failed || requestId != restoreId) return@post
-                    if (!preserveFragment) scrollTo(0, (progression * scrollLimit).roundToInt())
+                    if (paged) {
+                        val layout = horizontalLayout
+                        val x = if (preserveFragment) layout.xForPage(layout.pageAtX(scrollX))
+                            else layout.xForProgress(progression)
+                        scrollTo(x, 0)
+                    } else if (!preserveFragment) scrollTo(0, (progression * scrollLimit).roundToInt())
                     lastProgress = measuredProgress ?: progression
                     restoring = false
+                    if (ready) onPage(curlPosition())
                     onRestored()
                 }
             }
@@ -491,11 +602,31 @@ private class EpubWebView(
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
+        if (paged && curlPosition() != null) {
+            val direction = when (keyCode) {
+                KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_PAGE_UP -> -1
+                KeyEvent.KEYCODE_DPAD_RIGHT, KeyEvent.KEYCODE_PAGE_DOWN -> 1
+                else -> 0
+            }
+            val turn = requestPageTurn
+            if (direction != 0 && turn != null) {
+                turn(direction)
+                return true
+            }
+        }
         if (ready && !restoring) interacted = true
         return super.onKeyDown(keyCode, event)
     }
 
     override fun performAccessibilityAction(action: Int, arguments: Bundle?): Boolean {
+        if (paged && curlPosition() != null) {
+            val turn = requestPageTurn
+            if (turn != null && (action == AccessibilityNodeInfo.ACTION_SCROLL_FORWARD ||
+                    action == AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD)) {
+                turn(if (action == AccessibilityNodeInfo.ACTION_SCROLL_FORWARD) 1 else -1)
+                return true
+            }
+        }
         if (ready && !restoring && (action == AccessibilityNodeInfo.ACTION_SCROLL_FORWARD ||
                 action == AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD)) interacted = true
         return super.performAccessibilityAction(action, arguments)
@@ -503,7 +634,7 @@ private class EpubWebView(
 
     override fun onScrollChanged(left: Int, top: Int, oldLeft: Int, oldTop: Int) {
         super.onScrollChanged(left, top, oldLeft, oldTop)
-        if (top == oldTop || !ready || restoring || !interacted || failed || released) return
+        if (paged || top == oldTop || !ready || restoring || !interacted || failed || released) return
         lastProgress = measuredProgress ?: return
         hasUnreportedScroll = true
         removeCallbacks(reportScroll)
@@ -520,6 +651,7 @@ private class EpubWebView(
     fun release() {
         flushProgress()
         released = true
+        requestPageTurn = null
         removeCallbacks(reportScroll)
         resourceJob.cancel()
         if (!rendererGone) stopLoading()
@@ -536,8 +668,12 @@ private class EpubWebView(
     private val scrollLimit: Int
         get() = (computeVerticalScrollRange() - computeVerticalScrollExtent()).coerceAtLeast(0)
 
+    private val horizontalLayout: EpubPageLayout
+        get() = EpubPageLayout(width, (computeHorizontalScrollRange() - computeHorizontalScrollExtent()).coerceAtLeast(0))
+
     private val measuredProgress: Double?
-        get() = scrollLimit.takeIf { it > 0 }?.let { (scrollY.toDouble() / it).coerceIn(0.0, 1.0) }
+        get() = if (paged) horizontalLayout.takeIf { it.pageCount > 1 }?.progressAtX(scrollX)
+        else scrollLimit.takeIf { it > 0 }?.let { (scrollY.toDouble() / it).coerceIn(0.0, 1.0) }
 }
 
 private fun Uri.bookHref(): String? {

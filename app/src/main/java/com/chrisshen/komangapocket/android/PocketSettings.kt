@@ -82,6 +82,13 @@ internal class PocketSettings(context: Context, storeName: String? = "pocket_app
         ),
     )
         private set
+    var epubPageCurl by mutableStateOf(store?.getBoolean("epub_page_curl", true) ?: true)
+        private set
+
+    fun updateEpubPageCurl(enabled: Boolean) {
+        epubPageCurl = enabled
+        store?.edit()?.putBoolean("epub_page_curl", enabled)?.apply()
+    }
 
     fun updateAppearance(value: PocketAppearance) {
         appearance = value
