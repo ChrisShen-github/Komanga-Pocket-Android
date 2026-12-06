@@ -11,29 +11,29 @@ import android.view.MotionEvent
 import android.view.VelocityTracker
 import android.view.View
 import android.view.ViewConfiguration
-import android.view.animation.DecelerateInterpolator
+import android.view.animation.PathInterpolator
 import android.widget.FrameLayout
 import androidx.core.graphics.createBitmap
 import kotlin.math.abs
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
-internal data class PocketEpubCurlPosition(val page: Int, val pageCount: Int)
+internal data class PocketEpubPagePosition(val page: Int, val pageCount: Int)
 
 // Created by the reader. Taps and accessibility clicks are handled by the content.
 @SuppressLint("ViewConstructor", "ClickableViewAccessibility")
-internal class PocketEpubCurlHost(
+internal class PocketEpubPageTurnHost(
     context: Context,
     val content: View,
     private val paperColor: Int,
-    private val position: () -> PocketEpubCurlPosition?,
+    private val position: () -> PocketEpubPagePosition?,
     private val previewPage: (Int) -> Unit,
     private val afterDrawReady: (() -> Unit) -> Unit,
     private val commitPage: (Int) -> Unit,
     private val canChangeSection: (Int) -> Boolean,
     private val changeSection: (Int) -> Unit,
 ) : FrameLayout(context) {
-    private val curl = PocketEpubCurlView(context)
+    private val pages = PocketEpubPageTurnView(context)
     private val gesture = ViewConfiguration.get(context)
     private var turn: Turn? = null
     private var animator: ValueAnimator? = null
@@ -48,12 +48,11 @@ internal class PocketEpubCurlHost(
 
     init {
         addView(content, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
-        addView(curl, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
-        curl.visibility = INVISIBLE
+        addView(pages, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
     }
 
     fun turn(direction: Int) {
-        val started = beginTurn(direction, height * 0.75f) ?: return
+        val started = beginTurn(direction) ?: return
         settle(started, accepted = true)
     }
 
@@ -96,7 +95,7 @@ internal class PocketEpubCurlHost(
         if (maxOf(abs(dx), abs(dy)) <= gesture.scaledTouchSlop) return false
         decidedGesture = true
         if (abs(dx) <= abs(dy)) return false
-        val started = beginTurn(if (dx < 0) 1 else -1, event.getY(index)) ?: return false
+        val started = beginTurn(if (dx < 0) 1 else -1) ?: return false
         parent?.requestDisallowInterceptTouchEvent(true)
         updateTurn(started, event, index)
         return true
@@ -138,7 +137,7 @@ internal class PocketEpubCurlHost(
         super.onDetachedFromWindow()
     }
 
-    private fun beginTurn(direction: Int, y: Float): Turn? {
+    private fun beginTurn(direction: Int): Turn? {
         if (released || turn != null || (direction != -1 && direction != 1) || width <= 0 || height <= 0) return null
         val current = position() ?: return null
         if (current.page !in 0 until current.pageCount) return null
@@ -146,11 +145,10 @@ internal class PocketEpubCurlHost(
         if (target == null && !canChangeSection(direction)) return null
 
         frontBuffer = capture(frontBuffer)
-        val active = Turn(current.page, target, direction, y.coerceIn(0f, height.toFloat()), frontBuffer != null)
+        val active = Turn(current.page, target, direction, frontBuffer != null)
         turn = active
         frontBuffer?.let { front ->
-            curl.show(front, null, direction > 0, paperColor)
-            curl.visibility = VISIBLE
+            pages.show(front, forward = direction > 0, changesSection = target == null, paper = paperColor)
             render(active)
         }
         if (target != null && active.hasSnapshot) {
@@ -161,7 +159,7 @@ internal class PocketEpubCurlHost(
                     afterFrame(active) {
                         if (!active.finishing) {
                             backBuffer = capture(backBuffer)
-                            frontBuffer?.let { curl.show(it, backBuffer, direction > 0, paperColor) }
+                            pages.showTarget(backBuffer)
                             render(active)
                         }
                     }
@@ -173,12 +171,11 @@ internal class PocketEpubCurlHost(
 
     private fun updateTurn(active: Turn, event: MotionEvent, index: Int) {
         active.progress = ((downX - event.getX(index)) * active.direction / width).coerceIn(0f, 1f)
-        active.touchY = event.getY(index).coerceIn(0f, height.toFloat())
         render(active)
     }
 
     private fun render(active: Turn) {
-        if (active.hasSnapshot) curl.frame(active.progress, active.touchY)
+        if (active.hasSnapshot) pages.frame(active.progress)
     }
 
     private fun settle(active: Turn, accepted: Boolean) {
@@ -190,7 +187,7 @@ internal class PocketEpubCurlHost(
         }
         val animation = ValueAnimator.ofFloat(active.progress, goal).also { animation ->
             animation.duration = (120 + (200 * abs(goal - active.progress)).roundToInt()).toLong()
-            animation.interpolator = DecelerateInterpolator(1.4f)
+            animation.interpolator = TurnInterpolator
             animation.addUpdateListener {
                 active.progress = it.animatedValue as Float
                 render(active)
@@ -271,8 +268,7 @@ internal class PocketEpubCurlHost(
         animator?.removeAllListeners()
         animator?.cancel()
         animator = null
-        curl.clear()
-        curl.visibility = INVISIBLE
+        pages.clear()
         parent?.requestDisallowInterceptTouchEvent(false)
     }
 
@@ -280,7 +276,6 @@ internal class PocketEpubCurlHost(
         val start: Int,
         val target: Int?,
         val direction: Int,
-        var touchY: Float,
         val hasSnapshot: Boolean,
         var progress: Float = 0f,
         var finishing: Boolean = false,
@@ -289,5 +284,6 @@ internal class PocketEpubCurlHost(
     private companion object {
         const val MaxSnapshotPixels = 1_400_000
         const val VisualFrameTimeoutMillis = 220L
+        val TurnInterpolator = PathInterpolator(0.32f, 0.72f, 0f, 1f)
     }
 }

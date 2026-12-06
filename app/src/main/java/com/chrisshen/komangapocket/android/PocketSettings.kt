@@ -82,11 +82,12 @@ internal class PocketSettings(context: Context, storeName: String? = "pocket_app
         ),
     )
         private set
-    var epubPageCurl by mutableStateOf(store?.getBoolean("epub_page_curl", true) ?: true)
+    // Read the paged mode saved by earlier versions.
+    var epubPagedReading by mutableStateOf(store?.getBoolean("epub_page_curl", true) ?: true)
         private set
 
-    fun updateEpubPageCurl(enabled: Boolean) {
-        epubPageCurl = enabled
+    fun updateEpubPagedReading(enabled: Boolean) {
+        epubPagedReading = enabled
         store?.edit()?.putBoolean("epub_page_curl", enabled)?.apply()
     }
 
