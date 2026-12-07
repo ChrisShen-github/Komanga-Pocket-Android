@@ -9,18 +9,53 @@ permissions:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  queue: max
 
 jobs:
   build:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    outputs:
+      release_tag: ${{ steps.version.outputs.tag }}
+      version_code: ${{ steps.version.outputs.code }}
 
     steps:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
+
+      - name: Check for a release version
+        id: version
+        shell: bash
+        env:
+          PREVIOUS_SHA: ${{ github.event.before }}
+        run: |
+          version_name() {
+            sed -nE 's/^[[:space:]]*versionName = "([0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9.-]+)?)"[[:space:]]*$/\1/p'
+          }
+          version_code() {
+            sed -nE 's/^[[:space:]]*versionCode = ([1-9][0-9]*)[[:space:]]*$/\1/p'
+          }
+          config=app/build.gradle.kts
+          old_config=$(git show "$PREVIOUS_SHA:$config")
+          name=$(version_name < "$config")
+          code=$(version_code < "$config")
+          old_name=$(version_name <<< "$old_config")
+          old_code=$(version_code <<< "$old_config")
+          if [[ -z "$name" || -z "$old_name" || ! "$code" =~ ^[1-9][0-9]*$ || ! "$old_code" =~ ^[1-9][0-9]*$ ]]; then
+            echo 'Could not read the current and previous Android versions.' >&2
+            exit 1
+          fi
+          if [[ "$name" == "$old_name" && "$code" == "$old_code" ]]; then
+            exit 0
+          fi
+          if [[ "$name" == "$old_name" ]] || (( code <= old_code )); then
+            echo 'Update versionName and increase versionCode to publish a release.' >&2
+            exit 1
+          fi
+          printf 'tag=v%s\ncode=%s\n' "$name" "$code" >> "$GITHUB_OUTPUT"
 
       - name: Set up JDK 25
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
@@ -52,3 +87,139 @@ jobs:
           name: Komanga-Pocket-Android-debug
           path: app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
+
+      - name: Build and lint the release APK
+        if: steps.version.outputs.tag != ''
+        run: bash ./gradlew --no-daemon :app:assembleRelease :app:lintRelease
+
+      - name: Upload unsigned release APK
+        if: steps.version.outputs.tag != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: Komanga-Pocket-Android-unsigned-release
+          path: app/build/outputs/apk/release/app-release-unsigned.apk
+          if-no-files-found: error
+          retention-days: 2
+
+  release:
+    if: needs.build.outputs.release_tag != ''
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: android-release
+    permissions:
+      contents: write
+    env:
+      RELEASE_TAG: ${{ needs.build.outputs.release_tag }}
+      VERSION_CODE: ${{ needs.build.outputs.version_code }}
+
+    steps:
+      - name: Check out release notes
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check existing release
+        id: existing
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          refs=$(git ls-remote --tags origin "refs/tags/$RELEASE_TAG" "refs/tags/$RELEASE_TAG^{}")
+          tag_commit=$(awk 'END { print $1 }' <<< "$refs")
+          if [[ -n "$tag_commit" && "$tag_commit" != "$GITHUB_SHA" ]]; then
+            echo 'This release tag already points to a different commit.' >&2
+            exit 1
+          fi
+          apk_name="Komanga-Pocket-Android-${RELEASE_TAG#v}-b$VERSION_CODE.apk"
+          found=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" |
+            jq -cs --arg tag "$RELEASE_TAG" '[.[][] | select(.tag_name == $tag)]')
+          if [[ $(jq 'length' <<< "$found") == 0 ]]; then
+            exit 0
+          fi
+          if [[ "$tag_commit" == "$GITHUB_SHA" ]] && jq -e --arg name "$apk_name" \
+            'length == 1 and (.[0] | (.draft | not) and any(.assets[]; .name == $name and .state == "uploaded"))' \
+            <<< "$found" > /dev/null; then
+            echo 'published=true' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo 'An incomplete release exists for this version. Review it before retrying.' >&2
+          exit 1
+
+      - name: Set up JDK 25
+        if: steps.existing.outputs.published != 'true'
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '25'
+
+      - name: Download unsigned release APK
+        if: steps.existing.outputs.published != 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: Komanga-Pocket-Android-unsigned-release
+          path: ${{ runner.temp }}/unsigned-release
+
+      - name: Prepare signing tools
+        if: steps.existing.outputs.published != 'true'
+        shell: bash
+        run: |
+          if [[ ! -x "$ANDROID_HOME/build-tools/36.0.0/apksigner" ]]; then
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "build-tools;36.0.0"
+          fi
+
+      - name: Sign and verify release APK
+        if: steps.existing.outputs.published != 'true'
+        shell: bash
+        env:
+          ANDROID_RELEASE_KEYSTORE: ${{ secrets.ANDROID_RELEASE_KEYSTORE }}
+          ANDROID_RELEASE_PASSWORD: ${{ secrets.ANDROID_RELEASE_PASSWORD }}
+        run: |
+          [[ -n "$ANDROID_RELEASE_KEYSTORE" && -n "$ANDROID_RELEASE_PASSWORD" ]]
+          umask 077
+          key_dir=$(mktemp -d "$RUNNER_TEMP/android-signing.XXXXXXXX")
+          trap 'rm -rf -- "$key_dir"' EXIT
+          printf '%s' "$ANDROID_RELEASE_KEYSTORE" | base64 --decode > "$key_dir/release.p12"
+          unset ANDROID_RELEASE_KEYSTORE
+          tools="$ANDROID_HOME/build-tools/36.0.0"
+          version="${RELEASE_TAG#v}"
+          apk="$RUNNER_TEMP/Komanga-Pocket-Android-$version-b$VERSION_CODE.apk"
+          "$tools/zipalign" -P 16 -f 4 "$RUNNER_TEMP/unsigned-release/app-release-unsigned.apk" "$key_dir/aligned.apk"
+          "$tools/apksigner" sign --ks "$key_dir/release.p12" --ks-type PKCS12 \
+            --ks-pass env:ANDROID_RELEASE_PASSWORD --out "$apk" "$key_dir/aligned.apk"
+          unset ANDROID_RELEASE_PASSWORD
+          cert=$("$tools/apksigner" verify --verbose --print-certs "$apk")
+          grep -Fx 'Verified using v2 scheme (APK Signature Scheme v2): true' <<< "$cert"
+          grep -Fx 'Signer #1 certificate SHA-256 digest: 8ffcdc592b8c07edc6a20deb0abe97f013bdac39a1251a0a4c37b26bdeaeaea2' <<< "$cert"
+          "$tools/zipalign" -c -P 16 4 "$apk"
+          badging=$("$tools/aapt" dump badging "$apk")
+          grep -F "package: name='com.chrisshen.komangapocket.android' versionCode='$VERSION_CODE' versionName='$version'" <<< "$badging"
+          if grep -q '^application-debuggable' <<< "$badging"; then
+            echo 'Refusing to publish a debuggable APK.' >&2
+            exit 1
+          fi
+
+      - name: Publish GitHub Release
+        if: steps.existing.outputs.published != 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="${RELEASE_TAG#v}"
+          apk="$RUNNER_TEMP/Komanga-Pocket-Android-$version-b$VERSION_CODE.apk"
+          notes="$RUNNER_TEMP/android-release-notes.md"
+          printf 'Komanga Pocket Android %s（Build %s），适用于 Android 8.0 及以上。\n\n' "$version" "$VERSION_CODE" > "$notes"
+          changelog="docs/releases/$RELEASE_TAG.md"
+          options=()
+          if [[ -f "$changelog" ]]; then
+            cat "$changelog" >> "$notes"
+          else
+            options+=(--generate-notes)
+          fi
+          printf '\n\n在下方 Assets 下载 `%s`。\n\n' "$(basename "$apk")" >> "$notes"
+          read -r checksum _ < <(sha256sum "$apk")
+          printf 'APK SHA-256\n\n```\n%s\n```\n\n' "$checksum" >> "$notes"
+          printf '源码采用 GPL-3.0-only。[对应源码](%s/%s/tree/%s) · [许可证全文](%s/%s/blob/%s/LICENSE)\n' \
+            "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$RELEASE_TAG" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$RELEASE_TAG" >> "$notes"
+          gh release create "$RELEASE_TAG" "$apk" --target "$GITHUB_SHA" --latest \
+            --title "Komanga Pocket Android $version (Build $VERSION_CODE)" --notes-file "$notes" "${options[@]}"
