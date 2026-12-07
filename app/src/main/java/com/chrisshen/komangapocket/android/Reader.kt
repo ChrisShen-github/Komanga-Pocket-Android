@@ -887,10 +887,22 @@ private fun ReaderArtworkViewport(
         var translation by remember(preferences.fit, preferences.allowsZoom, maxWidth, maxHeight) {
             mutableStateOf(Offset(0f, baseOverflow))
         }
+        fun horizontalPanLimit(zoom: Float): Float = ((art.x * zoom - viewport.x) / 2).coerceAtLeast(0f)
+
         fun bounded(translation: Offset, zoom: Float): Offset {
-            val horizontal = ((art.x * zoom - viewport.x) / 2).coerceAtLeast(0f)
+            val horizontal = horizontalPanLimit(zoom)
             val vertical = ((art.y * zoom - viewport.y) / 2).coerceAtLeast(0f)
             return Offset(translation.x.coerceIn(-horizontal, horizontal), translation.y.coerceIn(-vertical, vertical))
+        }
+        fun canPanArtwork(drag: Offset): Boolean {
+            if (scale <= 1f) return false
+            if (preferences.turnGesture != PocketReaderTurnGesture.Swipe || abs(drag.y) >= abs(drag.x)) return true
+
+            // An outward swipe at the edge belongs to the pager. Inward and vertical swipes still pan the artwork.
+            val limit = horizontalPanLimit(scale)
+            val current = translation.x.coerceIn(-limit, limit)
+            val remaining = if (drag.x > 0f) limit - current else limit + current
+            return remaining > 0.5f
         }
         val transform = rememberTransformableState { centroid, zoom, pan, _ ->
             val newScale = (scale * zoom).coerceIn(1f, 5f)
@@ -905,7 +917,7 @@ private fun ReaderArtworkViewport(
         }
         Box(
             Modifier.fillMaxSize().readerControlsAction(controlsLabel, onToggleControls)
-                .transformable(transform, canPan = { scale > 1f }, enabled = preferences.allowsZoom,
+                .transformable(transform, canPan = ::canPanArtwork, enabled = preferences.allowsZoom,
                     lockRotationOnZoomPan = true)
                 .scrollable(scroll, Orientation.Vertical, enabled = baseOverflow > 0f && scale == 1f)
                 .readerTapInput { onTap(it, scale > 1.01f) },
