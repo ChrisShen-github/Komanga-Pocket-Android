@@ -10,7 +10,7 @@ Android 版用 Kotlin 和 Jetpack Compose 编写，保留了 iOS 版的杂志刊
 
 当前版本 **0.1.9-preview（Build 10）** · Android 8.0 及以上
 
-[Android 下载（Releases）](https://github.com/ChrisShen-github/Komanga-Pocket-Android/releases) · [Komanga Pocket iOS 版](https://github.com/ChrisShen-github/Komanga-Pocket-IOS)
+[Android 最新版下载](https://github.com/ChrisShen-github/Komanga-Pocket-Android/releases/latest) · [Komanga Pocket iOS 版](https://github.com/ChrisShen-github/Komanga-Pocket-IOS)
 
 ## 截图
 
@@ -30,7 +30,7 @@ Android 版用 Kotlin 和 Jetpack Compose 编写，保留了 iOS 版的杂志刊
 
 ## 安装和连接
 
-签名 APK 发布后可从 [GitHub Releases](https://github.com/ChrisShen-github/Komanga-Pocket-Android/releases) 对应版本的 Assets 下载。在 Android 设备上打开 `.apk` 即可安装。已经用 Android Studio 装过 Debug 包的设备会遇到签名冲突。没有安装包时，可以按下面的步骤从源码构建。
+在 [GitHub Releases](https://github.com/ChrisShen-github/Komanga-Pocket-Android/releases) 选择版本，从该版本的 Assets 下载签名 APK。在 Android 设备上打开 `.apk` 即可安装。已经用 Android Studio 装过 Debug 包的设备会遇到签名冲突。也可以按下面的步骤从源码构建。
 
 1. 打开 App，点「添加 Komga 服务器」。手边没有服务器时，可以点「浏览演示漫画库」先试用。
 2. 填写手机能访问的服务器地址。地址可以带端口或反向代理子路径，例如 `https://manga.example.com/komga`。
