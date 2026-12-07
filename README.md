@@ -18,8 +18,6 @@ Android 版用 Kotlin 和 Jetpack Compose 编写，保留了 iOS 版的杂志刊
 | :---: | :---: | :---: | :---: |
 | <img src="docs/media/readme-home.jpg" width="180" alt="完整首页，显示《哆啦A梦》的续读卡片和下方的漫画书架"> | <img src="docs/media/readme-library.jpg" width="180" alt="六部作品在漫画库中排成三列两行"> | <img src="docs/media/readme-detail.jpg" width="180" alt="《更衣人偶坠入爱河》的封面、简介和章节列表"> | <img src="docs/media/readme-reader.jpg" width="180" alt="阅读器打开《更衣人偶坠入爱河》的漫画页"> |
 
-截图中的作品来自普通漫画库，手机和平板的详情与阅读器都展示《更衣人偶坠入爱河》。
-
 ### Android 平板 · 横屏
 
 | 首页 | 漫画库 |
