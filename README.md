@@ -8,7 +8,7 @@ Komanga Pocket 是一个连接自建 Komga 的 Android 漫画阅读器。可以�
 
 Android 版用 Kotlin 和 Jetpack Compose 编写，保留了 iOS 版的杂志刊头、封面排版和底部三个入口。窗口拉宽后，导航会移到侧边，漫画库和详情也会重新排版。
 
-当前版本 **0.1.9-preview（Build 10）** · Android 8.0 及以上
+当前版本 **0.1.10-preview（Build 11）** · Android 8.0 及以上
 
 [Android 最新版下载](https://github.com/ChrisShen-github/Komanga-Pocket-Android/releases/latest) · [Komanga Pocket iOS 版](https://github.com/ChrisShen-github/Komanga-Pocket-IOS)
 
