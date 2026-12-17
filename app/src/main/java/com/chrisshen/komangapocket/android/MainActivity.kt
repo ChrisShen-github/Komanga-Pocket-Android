@@ -114,26 +114,57 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
-    private val pocket: PocketModel by viewModels()
+    private val model = viewModels<PocketModel>()
+    private val session: PocketLockSession by viewModels()
+    private lateinit var appLock: PocketAppLock
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        appLock = PocketAppLock(this, session) { model.value.returnToForeground() }
         setContent {
-            val dark = pocket.settings.appearance.isDark()
-            PocketTheme(dark) { PocketApp(pocket, window = window) }
+            val screens = rememberSaveableStateHolder()
+            if (appLock.covered) {
+                val appearance = remember { PocketSettings(application).appearance }
+                PocketTheme(appearance.isDark()) { PocketLockScreen(appLock) }
+            } else {
+                // Remove sheets and dialogs as well as the reader while locked.
+                // Restore navigation and reading position only after verification.
+                screens.SaveableStateProvider("pocket") {
+                    val pocket = model.value
+                    PocketTheme(pocket.settings.appearance.isDark()) {
+                        PocketApp(pocket, window = window, appLock = appLock)
+                    }
+                }
+            }
         }
     }
 
     override fun onStart() {
         super.onStart()
-        pocket.downloads.setWindowVisible(true)
-        pocket.returnToForeground()
+        (application as PocketApplication).downloads.setWindowVisible(true)
+        if (!session.locked) model.value.returnToForeground()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        appLock.resume()
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (::appLock.isInitialized) appLock.focusChanged(hasFocus)
+    }
+
+    override fun onPause() {
+        appLock.pause()
+        super.onPause()
     }
 
     override fun onStop() {
-        pocket.downloads.setWindowVisible(false)
-        pocket.flushProgress()
+        appLock.stop()
+        (application as PocketApplication).downloads.setWindowVisible(false)
+        if (model.isInitialized()) model.value.flushProgress()
         super.onStop()
     }
 }
@@ -188,7 +219,8 @@ private data class PocketPane(
 }
 
 @Composable
-private fun PocketApp(model: PocketModel? = null, settings: PocketSettings? = model?.settings, window: Window? = null) {
+private fun PocketApp(model: PocketModel? = null, settings: PocketSettings? = model?.settings,
+                      window: Window? = null, appLock: PocketAppLock? = null) {
     var selectedTab by rememberSaveable { mutableStateOf(PocketTab.Home) }
     var demoMode by rememberSaveable { mutableStateOf(model == null) }
     var demoBookId by rememberSaveable { mutableStateOf<String?>(null) }
@@ -484,6 +516,7 @@ private fun PocketApp(model: PocketModel? = null, settings: PocketSettings? = mo
                                                     onBack = { accountPage = null }, onConnect = ::openConnection)
                                             } else {
                                                 PocketAccount(scrollClearance, model, demo, { openConnection(null) }, ::showDemo,
+                                                    appLock = appLock,
                                                     onPage = { accountPage = it },
                                                     onFavorites = {
                                                         favoritesForDetail = false

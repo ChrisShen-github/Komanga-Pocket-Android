@@ -90,6 +90,7 @@ internal fun PocketAccount(
     onDemo: () -> Unit,
     onPage: (PocketAccountPage) -> Unit,
     onFavorites: () -> Unit,
+    appLock: PocketAppLock?,
 ) {
     val saved = model?.savedServer
     val colors = MaterialTheme.colorScheme
@@ -155,6 +156,10 @@ internal fun PocketAccount(
         AccountGroup("设置") {
             AccountLink("外观") { onPage(PocketAccountPage.Appearance) }
             AccountDivider()
+            if (appLock != null) {
+                PocketLockSetting(appLock)
+                AccountDivider()
+            }
             AccountLink("阅读偏好") { onPage(PocketAccountPage.Reader) }
             AccountDivider()
             AccountLink("关于") { onPage(PocketAccountPage.About) }
