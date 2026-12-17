@@ -8,7 +8,7 @@ Komanga Pocket 是一个连接自建 Komga 的 Android 漫画阅读器。可以�
 
 Android 版用 Kotlin 和 Jetpack Compose 编写，保留了 iOS 版的杂志刊头、封面排版和底部三个入口。窗口拉宽后，导航会移到侧边，漫画库和详情也会重新排版。
 
-当前版本 **0.1.10-preview（Build 11）** · Android 8.0 及以上
+当前版本 **0.1.11-preview（Build 12）** · Android 8.0 及以上
 
 [Android 最新版下载](https://github.com/ChrisShen-github/Komanga-Pocket-Android/releases/latest) · [Komanga Pocket iOS 版](https://github.com/ChrisShen-github/Komanga-Pocket-IOS)
 
@@ -35,6 +35,8 @@ Android 版用 Kotlin 和 Jetpack Compose 编写，保留了 iOS 版的杂志刊
 3. 选择账号密码或 API Key，点「连接服务器」。如果还没部署 Komga，可以先看 [Komga 搭建文档](https://komga.org/docs/category/installation/)。
 
 已经连上之后，可以从「我的 → 管理服务器」添加或切换连接。登录信息使用 Android Keystore 加密保存在设备上。
+
+在「我的 → 设置 → 应用锁」开启后，每次启动或从后台返回，都要通过系统验证才能继续阅读。可以用设备的锁屏密码，也可以在支持的设备上用指纹解锁。应用锁默认关闭。
 
 ## 找漫画和阅读
 
