@@ -641,7 +641,6 @@ private fun ContinuousReader(
                     enabled = preferences.allowsZoom, lockRotationOnZoomPan = true)
                 .readerTapInput { onToggleControls() },
             horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(2.dp),
         ) {
             items(pageCount, key = { it }) { page ->
                 val loaded = readerPage(cache, page, page in visiblePages || page == anchor) { beforeRetry(page) }
@@ -654,17 +653,19 @@ private fun ContinuousReader(
                     else -> viewportWidth
                 }
                 val width = baseWidth * zoom
-                Box(Modifier.fillMaxWidth().height(maxOf(120.dp, width / aspect)),
+                val bitmap = loaded.image
+                // A webtoon can be split into very short strips. Only placeholders need a minimum height.
+                val height = width / aspect
+                Box(Modifier.fillMaxWidth().height(if (bitmap == null) maxOf(120.dp, height) else height),
                     contentAlignment = Alignment.Center) {
-                    val bitmap = loaded.image
                     if (bitmap != null) {
                         Image(remember(bitmap) { bitmap.asImageBitmap() }, "第 ${page + 1} 页",
                             Modifier.readerControlsAction(readerControlsLabel(showControls), onToggleControls)
-                                .requiredSize(width, width / aspect).graphicsLayer {
+                                .requiredSize(width, height).graphicsLayer {
                                     val limit = ((width.toPx() - widthPixels) / 2f).coerceAtLeast(0f)
                                     translationX = panX.coerceIn(-limit, limit)
                                 },
-                            contentScale = ContentScale.Fit, colorFilter = readerBrightness(preferences.brightness))
+                            contentScale = ContentScale.FillBounds, colorFilter = readerBrightness(preferences.brightness))
                     } else if (page in visiblePages || page == anchor) ReaderPageStatus(loaded)
                 }
             }
